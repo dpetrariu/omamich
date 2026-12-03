@@ -16,6 +16,7 @@ import sys
 import tarfile
 import tempfile
 import threading
+import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from ui_e2e import Harness, free_port, wait_for, _ping  # noqa: E402
@@ -52,6 +53,47 @@ def serve(folder):
     return server, f"http://127.0.0.1:{port}"
 
 
+class Hostile(http.server.BaseHTTPRequestHandler):
+    """A release server that never plays fair: /big/ sends more than it should,
+    with or without saying how much; /slow/ never finishes."""
+
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-Type", "application/gzip")
+        try:
+            if self.path.startswith("/big-declared/"):
+                self.send_header("Content-Length", str(8 * 1024 * 1024))
+                self.end_headers()
+                for _ in range(8 * 1024):
+                    self.wfile.write(b"\0" * 1024)
+            elif self.path.startswith("/big-undeclared/"):
+                self.end_headers()
+                while True:
+                    self.wfile.write(b"\0" * 65536)
+            else:
+                self.end_headers()
+                while True:
+                    self.wfile.write(b"\0")
+                    self.wfile.flush()
+                    time.sleep(0.2)
+        except OSError:
+            pass
+
+
+def run_fetch(plugin, releases, **limits):
+    """scripts/fetch-backend.sh on its own, the way install.sh runs it."""
+    env = dict(os.environ, OMAMICH_RELEASES_URL=releases, TMPDIR=os.path.join(plugin, "tmp"),
+               **{k: str(v) for k, v in limits.items()})
+    os.makedirs(env["TMPDIR"], exist_ok=True)
+    started = time.monotonic()
+    done = subprocess.run([os.path.join(plugin, "scripts", "fetch-backend.sh")], env=env,
+                          capture_output=True, text=True, timeout=120)
+    return done.returncode, done.stderr, time.monotonic() - started, os.listdir(env["TMPDIR"])
+
+
 def plugin_copy(root, pin):
     """The plugin as `omarchy plugin add` leaves it: code and the committed
     checksums, no bin/, no target/."""
@@ -65,12 +107,14 @@ def plugin_copy(root, pin):
     return plugin
 
 
-def start(binary_unused, port, root, plugin, releases, version):
+def start(binary_unused, port, root, plugin, releases, version, **extra):
     h = Harness("/nonexistent", port, root, root)
     h.stop()
     env = dict(h.env)
     env.pop("OMAMICH_BIN")
-    env.update(OMAMICH_UI=os.path.join(plugin, "ui"), OMAMICH_VERSION=version, OMAMICH_RELEASES_URL=releases)
+    # The stand-in release holds a debug build, far larger than a real one.
+    env.update(OMAMICH_UI=os.path.join(plugin, "ui"), OMAMICH_VERSION=version, OMAMICH_RELEASES_URL=releases,
+               OMAMICH_FETCH_MAX_BYTES=str(1 << 30), **extra)
     h.env = env
     h.proc = subprocess.Popen(["qs", "-p", h.shell], env=env, stdout=h.log, stderr=subprocess.STDOUT)
     return h
@@ -131,6 +175,57 @@ def main():
         assert "no checksum" in h.ipc("js", "service.backendMessage"), h.ipc("js", "service.backendMessage")
         assert not os.path.exists(os.path.join(plugin, "bin", "omamich"))
         print("ok: a version without a committed checksum is not downloaded")
+
+        # A release that sends more than a backend could be, whether or not it
+        # admits the length: dropped at the limit, before any checksum.
+        hostile = http.server.ThreadingHTTPServer(("127.0.0.1", free_port()), Hostile)
+        hostile.daemon_threads = True
+        threading.Thread(target=hostile.serve_forever, daemon=True).start()
+        servers.append(hostile)
+        hostile_url = f"http://127.0.0.1:{hostile.server_address[1]}"
+        root = os.path.join(work, "d")
+        os.makedirs(root)
+        plugin = plugin_copy(root, pin)
+        for kind in ("big-declared", "big-undeclared"):
+            code, err, took, left = run_fetch(plugin, f"{hostile_url}/{kind}", OMAMICH_FETCH_MAX_BYTES=1 << 20)
+            assert code == 4 and "larger than 1 MiB" in err, (kind, code, err)
+            assert took < 30 and not left, (kind, took, left)
+            assert not os.path.exists(os.path.join(plugin, "bin", "omamich"))
+        print("ok: an oversized download is stopped at the size limit")
+
+        # A release that never finishes: dropped at the deadline.
+        code, err, took, left = run_fetch(plugin, f"{hostile_url}/slow", OMAMICH_FETCH_MAX_SECONDS=3)
+        assert code == 4 and "longer than 3 seconds" in err, (code, err)
+        assert took < 20 and not left, (took, left)
+        print("ok: a download that never ends is stopped at the deadline")
+
+        # The same through the plugin: the window reports the failure.
+        root = os.path.join(work, "e")
+        os.makedirs(root)
+        plugin = plugin_copy(root, pin)
+        h = start(binary, port, root, plugin, f"{hostile_url}/slow", version, OMAMICH_FETCH_MAX_SECONDS="3")
+        harnesses.append(h)
+        wait_for("the endless download fails", lambda: h.ipc("js", "service ? service.backendState : ''") == "failed", 30)
+        assert "longer than 3 seconds" in h.ipc("js", "service.backendMessage"), h.ipc("js", "service.backendMessage")
+        h.stop()
+
+        # A fetch script that ignores its own deadline: the plugin's watchdog
+        # stops it, and the download it had running goes with it.
+        root = os.path.join(work, "f")
+        os.makedirs(root)
+        plugin = plugin_copy(root, pin)
+        script = os.path.join(plugin, "scripts", "fetch-backend.sh")
+        marker = os.path.join(root, "fetch.pid")
+        with open(script, "w") as f:
+            f.write(f"#!/usr/bin/env bash\necho $$ > {marker}\nexec sleep 600\n")
+        h = start(binary, port, root, plugin, f"{hostile_url}/slow", version, OMAMICH_FETCH_MAX_SECONDS="1")
+        harnesses.append(h)
+        wait_for("the watchdog gives up", lambda: h.ipc("js", "service ? service.backendState : ''") == "failed", 40)
+        assert "longer than 1 seconds" in h.ipc("js", "service.backendMessage"), h.ipc("js", "service.backendMessage")
+        pid = int(open(marker).read())
+        wait_for("the stuck script is stopped", lambda: not os.path.exists(f"/proc/{pid}"), 10)
+        h.stop()
+        print("ok: the plugin's watchdog stops a fetch that overruns")
         print("all fetch checks passed")
     finally:
         for h in harnesses:

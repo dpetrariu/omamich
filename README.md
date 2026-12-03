@@ -34,7 +34,7 @@ curl -fsSL https://raw.githubusercontent.com/dpetrariu/omamich/main/install.sh |
 
 It downloads Omamich into `~/.local/share/omamich-plugin`, fetches the prebuilt backend for your machine (x86_64 or ARM; checked against the checksums committed in this repository), adds the plugin to Omarchy with its bar icon and an "Upload to Immich" entry for your file manager, and restarts the shell. If no prebuilt backend fits, it builds one instead, installing a C compiler and Rust if needed (pacman may ask for your password). `--build` always builds from source.
 
-Already have Omarchy's plugin manager in mind? `omarchy plugin add https://github.com/dpetrariu/omamich.git --enable` works too: the first time the window opens, Omamich downloads its backend by itself. The installer additionally sets up the file-manager entry.
+Already have Omarchy's plugin manager in mind? `omarchy plugin add https://github.com/dpetrariu/omamich.git --enable` works too: the first time the window opens, Omamich downloads its backend by itself (at most 64 MiB and five minutes; anything larger or slower is dropped before it is checked). The installer additionally sets up the file-manager entry.
 
 Prefer to look first? Clone it and run the same script from the checkout, which then installs from that folder:
 

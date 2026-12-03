@@ -53,6 +53,25 @@ Item {
     fetcher.running = true
   }
 
+  // scripts/fetch-backend.sh limits its own download to this many seconds
+  // (and to a size). The watchdog below is the outer guard: if the script is
+  // still running a little after that, it is stopped and the download fails.
+  readonly property int fetchMaxSeconds: {
+    var n = parseInt(Quickshell.env("OMAMICH_FETCH_MAX_SECONDS") || "", 10)
+    return n > 0 ? n : 300
+  }
+
+  Timer {
+    id: fetchWatchdog
+    interval: (root.fetchMaxSeconds + 15) * 1000
+    running: fetcher.running
+    onTriggered: {
+      root.backendMessage = "Downloading the backend took longer than " + root.fetchMaxSeconds + " seconds; giving up"
+      root.backendState = "failed"
+      fetcher.running = false
+    }
+  }
+
   Process {
     id: checkoutProbe
     command: ["test", "-d", root.pluginDir + "/target"]

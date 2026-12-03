@@ -1,5 +1,5 @@
-# The prebuilt backends of v0.1.6, as the Release workflow built them from tag v0.1.6 (c918318).
+# The prebuilt backends of v0.1.7, as the Release workflow built them from tag v0.1.7 (ab689b5).
 # scripts/fetch-backend.sh installs a download only if it matches a line here; scripts/release.sh
 # writes this file after each release.
-05b836db926464a7af3af16f6a5d13920f93b8a9c9e0552ff4b0fd8ea955811a  omamich-0.1.6-linux-aarch64.tar.gz
-f3cc29c6848d5e799d75aec127b33ff0272db2610407c7af556a8a75510b59db  omamich-0.1.6-linux-x86_64.tar.gz
+42069e4fade1aecf70764df06cf1dc3009091d4c2d3fb05324f773ada55f3439  omamich-0.1.7-linux-aarch64.tar.gz
+5f0c8040ad9cd7f87c5bbb9a17fd8abee8b91023b58dce2356eb5645a0bce5c7  omamich-0.1.7-linux-x86_64.tar.gz

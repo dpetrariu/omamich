@@ -29,6 +29,22 @@ Your [Immich](https://immich.app) photo library in a native Omarchy window, plus
 You need [Omarchy](https://omarchy.org) 4 or later (Omamich is a plugin for its Quickshell-based shell) and an [Immich](https://immich.app) server. It runs on x86_64 and ARM.
 
 <!-- install:begin -->
+These lines install Omamich 0.1.7. They download the installer from one exact commit, check it against its checksum, and run it only if it matches:
+
+```bash
+curl -fsSL -o omamich-install.sh https://raw.githubusercontent.com/dpetrariu/omamich/3af9674fe2a682358bb6832e1b983464d4102e45/install.sh
+echo "d5ff95d9b87602ce8965696953e694e22e052ce9ba420142cd94a67235bf5c74  omamich-install.sh" | sha256sum --check \
+  && OMAMICH_COMMIT=3af9674fe2a682358bb6832e1b983464d4102e45 bash omamich-install.sh
+```
+
+Prefer to look first? Clone that same commit and run the installer from the checkout, which then installs from that folder:
+
+```bash
+git clone https://github.com/dpetrariu/omamich.git
+cd omamich
+git checkout --detach 3af9674fe2a682358bb6832e1b983464d4102e45
+./install.sh
+```
 <!-- install:end -->
 
 The installer checks out that commit into `~/.local/share/omamich-plugin`, downloads the backend built for your machine, adds the plugin to Omarchy with its bar icon and an "Upload to Immich" entry for your file manager, and restarts the shell. The backend is used only if it matches the checksums committed in this repository, both the archive's and the binary's inside it; if none can be installed, the installer stops and says so. Nothing is compiled and no package is installed unless you run it with `--build`, which builds the backend from source and installs a C compiler and Rust if they are missing (pacman then asks for your password).

@@ -2,21 +2,24 @@
 CARGO ?= cargo
 BIN := bin/omamich
 
-.PHONY: build install link test test-rust test-sync test-library test-ui test-fetch test-qml lint clean
+.PHONY: build install link test test-rust test-sync test-library test-ui test-fetch test-install test-launcher test-qml lint clean
 
 build:
 	$(CARGO) build --release --locked
 
-# The plugin runs bin/omamich from its own folder.
+# The plugin runs bin/omamich from its own folder. A build made here is not
+# one of the releases pinned in backend.sha256, so its checksum is noted beside
+# it: the plugin runs a backend only if it is a pinned one or matches that note.
 install: build
 	mkdir -p bin
 	install -m 755 target/release/omamich $(BIN)
+	sha256sum < $(BIN) | cut -d' ' -f1 > bin/.built-here
 
 # Point Omarchy at this checkout and enable the plugin (bar widget, service, window).
 link: install
 	./scripts/link-plugin.sh
 
-test: test-rust test-sync test-library test-ui test-fetch test-qml lint
+test: test-rust test-sync test-library test-ui test-fetch test-install test-launcher test-qml lint
 
 test-rust:
 	$(CARGO) test --locked
@@ -46,6 +49,16 @@ test-ui:
 test-fetch:
 	$(CARGO) build --locked
 	python3 tests/fetch_e2e.py target/debug/omamich
+
+# install.sh as the README runs it, against a local stand-in for GitHub: no
+# build and no sudo unless asked. Also checks the README's install lines.
+test-install:
+	$(CARGO) build --locked
+	python3 tests/install_e2e.py target/debug/omamich
+
+# The launcher entries: written once, and never over a file that is not ours.
+test-launcher:
+	python3 tests/launcher_e2e.py
 
 # Components driven with a synthetic mouse (hover, click) under QtTest.
 test-qml:

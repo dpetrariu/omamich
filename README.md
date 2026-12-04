@@ -26,23 +26,18 @@ Your [Immich](https://immich.app) photo library in a native Omarchy window, plus
 
 ## Install
 
-You need [Omarchy](https://omarchy.org) 4 or later (Omamich is a plugin for its Quickshell-based shell) and an [Immich](https://immich.app) server. Omamich is built from source on your computer, so it runs on x86_64 and ARM alike; the installer fetches what it needs to build (a C compiler, and Rust through mise).
+You need [Omarchy](https://omarchy.org) 4 or later (Omamich is a plugin for its Quickshell-based shell) and an [Immich](https://immich.app) server. It runs on x86_64 and ARM.
 
-```bash
-curl -fsSL https://raw.githubusercontent.com/dpetrariu/omamich/main/install.sh | bash
-```
+<!-- install:begin -->
+<!-- install:end -->
 
-It downloads Omamich into `~/.local/share/omamich-plugin`, fetches the prebuilt backend for your machine (x86_64 or ARM; checked against the checksums committed in this repository), adds the plugin to Omarchy with its bar icon and an "Upload to Immich" entry for your file manager, and restarts the shell. If no prebuilt backend fits, it builds one instead, installing a C compiler and Rust if needed (pacman may ask for your password). `--build` always builds from source.
+The installer checks out that commit into `~/.local/share/omamich-plugin`, downloads the backend built for your machine, adds the plugin to Omarchy with its bar icon and an "Upload to Immich" entry for your file manager, and restarts the shell. The backend is used only if it matches the checksums committed in this repository, both the archive's and the binary's inside it; if none can be installed, the installer stops and says so. Nothing is compiled and no package is installed unless you run it with `--build`, which builds the backend from source and installs a C compiler and Rust if they are missing (pacman then asks for your password).
 
-Already have Omarchy's plugin manager in mind? `omarchy plugin add https://github.com/dpetrariu/omamich.git --enable` works too: the first time the window opens, Omamich downloads its backend by itself (at most 64 MiB and five minutes; anything larger or slower is dropped before it is checked). The installer additionally sets up the file-manager entry.
+Already have Omarchy's plugin manager in mind? `omarchy plugin add https://github.com/dpetrariu/omamich.git --enable` works too: the first time the shell loads the plugin, Omamich downloads its backend by itself (at most 64 MiB and five minutes; anything larger or slower is dropped before it is checked). The installer additionally sets up the launcher and file-manager entries.
 
-Prefer to look first? Clone it and run the same script from the checkout, which then installs from that folder:
+On every start Omamich compares its backend with the committed checksum before running it. A backend that does not match, whether an older version or a file from somewhere else, is not run; the pinned build is downloaded in its place. (The one exception is a backend you built on this computer, with `install.sh --build` or `make install`: that is noted as your own build and runs as it is.)
 
-```bash
-git clone https://github.com/dpetrariu/omamich.git
-cd omamich
-./install.sh
-```
+The launcher entries and the icon go into `~/.local/share`. If files of your own already have those names, or you edited the ones Omamich put there, they are left as they are: Omamich updates and removes only files it wrote that have not changed since.
 
 ### First start
 
@@ -58,7 +53,7 @@ Folder sync starts switched off; turn it on and add folders under **Folder sync*
 
 ### Update
 
-Run the `curl` line again. It moves to the newest release, fetches its backend and restarts the shell; `OMAMICH_COMMIT=<full commit SHA>` installs a specific commit instead. In a checkout of your own, `git pull` and run `./install.sh`. If you installed with `omarchy plugin add`, `omarchy plugin update dpetrariu.omamich` works as well; the new backend is downloaded the next time the shell loads the plugin.
+Run the install lines again, taken from the newest README: each release has its own, naming its commit. They move the same folder to that release, fetch its backend and restart the shell. In a checkout of your own, `git pull` and run `./install.sh`. If you installed with `omarchy plugin add`, `omarchy plugin update dpetrariu.omamich` works as well; the new backend is downloaded the next time the shell loads the plugin.
 
 ### Uninstall
 
@@ -90,7 +85,7 @@ omarchy restart shell   # the shell caches QML; restart it after UI edits
 qs log -i "$(ls -t /run/user/$UID/quickshell/by-id/ | head -1)" -f | grep omamich
 ```
 
-A checkout with a `target/` folder is treated as a development copy: the plugin uses the backend you build and never downloads one over it. `./install.sh` from a checkout builds from source.
+A backend built in the checkout with `make install` is treated as your own: the plugin uses it and never downloads one over it. `./install.sh --build` from a checkout builds from source.
 
 Releases: `scripts/release.sh 0.2.0` bumps the version in `Cargo.toml` and `manifest.json`, tags and pushes the tag; the Release workflow tests, builds the x86_64 and ARM backends and publishes them, and the script then commits their checksums to `backend.sha256` and pushes `main`. A published release is never replaced. CI runs the unit, sync, library and UI-logic tests on every push.
 

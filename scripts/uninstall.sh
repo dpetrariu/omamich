@@ -24,9 +24,8 @@ for link in "$config/omarchy/plugins/dpetrariu.omamich" "$config/omarchy/plugins
     rm "$link"
   fi
 done
-rm -f "$data/applications/omamich.desktop" "$data/applications/omamich-upload.desktop"
-rm -f "$data/icons/hicolor/scalable/apps/omamich.svg"
-update-desktop-database "$data/applications" 2>/dev/null || true
+# The launcher entries and the icon, unless they are files of the person's own.
+"$project_dir/scripts/install-launcher.sh" --remove >/dev/null
 command -v omarchy-shell >/dev/null && omarchy-shell shell rescanPlugins >/dev/null 2>&1 || true
 
 if $purge; then

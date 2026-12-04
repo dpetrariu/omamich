@@ -10,6 +10,7 @@ import http.server
 import json
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -26,8 +27,8 @@ REPO = os.path.dirname(HERE)
 
 
 def make_release(binary, version, folder, tamper=False):
-    """A stand-in release; returns the backend.sha256 line for the genuine build.
-    A tampered release also ships a SHA256SUMS that matches its tampered file,
+    """A stand-in release; returns the backend.sha256 lines for the genuine
+    build: the archive's checksum and the binary's. A tampered release also ships a SHA256SUMS that matches its tampered file,
     as anyone able to replace the release's files could."""
     arch = {"x86_64": "x86_64", "amd64": "x86_64", "aarch64": "aarch64", "arm64": "aarch64"}[platform.machine()]
     asset = f"omamich-{version}-linux-{arch}.tar.gz"
@@ -36,13 +37,24 @@ def make_release(binary, version, folder, tamper=False):
     path = os.path.join(out, asset)
     with tarfile.open(path, "w:gz") as tar:
         tar.add(binary, arcname="omamich")
-    pin = f"{hashlib.sha256(open(path, 'rb').read()).hexdigest()}  {asset}\n"
+    pin = (f"{hashlib.sha256(open(path, 'rb').read()).hexdigest()}  {asset}\n"
+           f"{sha256(binary)}  {asset.removesuffix('.tar.gz')}\n")
     if tamper:
         with open(path, "ab") as f:
             f.write(b"x")
     with open(os.path.join(out, "SHA256SUMS"), "w") as f:
         f.write(f"{hashlib.sha256(open(path, 'rb').read()).hexdigest()}  {asset}\n")
     return pin
+
+
+def sha256(path):
+    return hashlib.sha256(open(path, "rb").read()).hexdigest()
+
+
+def check(plugin):
+    """scripts/fetch-backend.sh --check: is the pinned backend installed?"""
+    return subprocess.run([os.path.join(plugin, "scripts", "fetch-backend.sh"), "--check"],
+                          capture_output=True, text=True, timeout=30).returncode
 
 
 def serve(folder):
@@ -131,6 +143,15 @@ def main():
     try:
         wait_for("mock is up", lambda: _ping(port), 10)
 
+        # The checksums committed for this version: both archives and both
+        # binaries. Without them no installed plugin could start.
+        pins = open(os.path.join(REPO, "backend.sha256")).read()
+        for arch in ("x86_64", "aarch64"):
+            for suffix in ("", ".tar.gz"):
+                name = f"omamich-{version}-linux-{arch}{suffix}"
+                assert re.search(rf"^[0-9a-f]{{64}}  {re.escape(name)}$", pins, re.M), f"backend.sha256 does not pin {name}"
+        print("ok: backend.sha256 pins this version's archives and binaries")
+
         # A genuine release: downloaded, checked, run.
         good = os.path.join(work, "good")
         pin = make_release(binary, version, good)
@@ -139,9 +160,11 @@ def main():
         root = os.path.join(work, "a")
         os.makedirs(root)
         plugin = plugin_copy(root, pin)
+        assert check(plugin) == 1, "nothing is installed yet"
         h = start(binary, port, root, plugin, url, version)
         harnesses.append(h)
         wait_for("the backend is downloaded and running", lambda: h.ipc("ready") == "yes", 60)
+        assert check(plugin) == 0 and sha256(os.path.join(plugin, "bin", "omamich")) == sha256(binary)
         out = subprocess.run([os.path.join(plugin, "bin", "omamich"), "version"], capture_output=True, text=True).stdout
         assert out.startswith(f"omamich {version} "), out
         wait_for("the library loads", lambda: h.value("app.activeGrid() ? app.activeGrid().total : 0") > 0, 30)
@@ -151,6 +174,7 @@ def main():
         # A tampered release, its SHA256SUMS rewritten to match: refused,
         # because only the checksum committed in the plugin counts.
         bad = os.path.join(work, "bad")
+        good_pin, good_url = pin, url
         pin = make_release(binary, version, bad, tamper=True)
         server, url = serve(bad)
         servers.append(server)
@@ -175,6 +199,134 @@ def main():
         assert "no checksum" in h.ipc("js", "service.backendMessage"), h.ipc("js", "service.backendMessage")
         assert not os.path.exists(os.path.join(plugin, "bin", "omamich"))
         print("ok: a version without a committed checksum is not downloaded")
+        pin, url = good_pin, good_url
+
+        # The archive matches but the binary's checksum is not the pinned one:
+        # refused before the binary is ever run.
+        root = os.path.join(work, "c2")
+        os.makedirs(root)
+        archive_line, binary_line = pin.splitlines()
+        plugin = plugin_copy(root, archive_line + "\n" + "0" * 64 + binary_line[64:] + "\n")
+        code, err, _, _ = run_fetch(plugin, url, OMAMICH_FETCH_MAX_BYTES=1 << 30)
+        assert code == 5 and "inside" in err, (code, err)
+        assert not os.path.exists(os.path.join(plugin, "bin", "omamich"))
+        # And with only the archive pinned, as before binaries were: nothing is downloaded.
+        plugin2 = plugin_copy(os.path.join(root, "x"), archive_line + "\n")
+        code, err, _, _ = run_fetch(plugin2, url, OMAMICH_FETCH_MAX_BYTES=1 << 30)
+        assert code == 5 and "no checksum" in err, (code, err)
+        print("ok: a backend that is not the pinned binary is refused unrun")
+
+        # A backend already in bin/ that is not the pinned build. It would
+        # answer `version` correctly, which is all the plugin used to ask; now
+        # it is never run, and the pinned build takes its place.
+        root = os.path.join(work, "g")
+        os.makedirs(root)
+        plugin = plugin_copy(root, pin)
+        ran = os.path.join(root, "ran")
+        os.makedirs(os.path.join(plugin, "bin"))
+        planted = os.path.join(plugin, "bin", "omamich")
+        with open(planted, "w") as f:
+            f.write(f"#!/bin/sh\necho x >> {ran}\necho 'omamich {version} (planted)'\n")
+        os.chmod(planted, 0o755)
+        assert check(plugin) == 1 and not os.path.exists(ran)
+        h = start(binary, port, root, plugin, url, version)
+        harnesses.append(h)
+        wait_for("the pinned backend replaces it", lambda: h.ipc("ready") == "yes", 60)
+        assert not os.path.exists(ran), "the planted backend was run"
+        assert sha256(planted) == sha256(binary)
+        h.stop()
+        print("ok: a backend that is not the pinned build is replaced without being run")
+
+        # The pinned build already in bin/: used as it is, nothing downloaded
+        # (the release address answers nothing).
+        root = os.path.join(work, "h")
+        os.makedirs(root)
+        plugin = plugin_copy(root, pin)
+        os.makedirs(os.path.join(plugin, "bin"))
+        shutil.copy(binary, os.path.join(plugin, "bin", "omamich"))
+        assert check(plugin) == 0
+        h = start(binary, port, root, plugin, f"http://127.0.0.1:{free_port()}", version)
+        harnesses.append(h)
+        wait_for("the installed backend runs", lambda: h.ipc("ready") == "yes", 60)
+        assert h.ipc("js", "service.backendState") == "ready"
+        h.stop()
+        print("ok: an installed backend that matches its checksum is used without a download")
+
+        # The backend stops while the shell runs, and meanwhile the file in
+        # bin/ has become something else: it is checked again before it is
+        # started again, so the stand-in is replaced, not run.
+        root = os.path.join(work, "h2")
+        os.makedirs(root)
+        plugin = plugin_copy(root, pin)
+        os.makedirs(os.path.join(plugin, "bin"))
+        shutil.copy(binary, os.path.join(plugin, "bin", "omamich"))
+        h = start(binary, port, root, plugin, url, version)
+        harnesses.append(h)
+        wait_for("the installed backend runs", lambda: h.ipc("ready") == "yes", 60)
+        ran = os.path.join(root, "ran")
+        planted = os.path.join(plugin, "bin", "omamich")
+        os.rename(planted, planted + ".gone")
+        with open(planted, "w") as f:
+            f.write(f"#!/bin/sh\necho x >> {ran}\nexec sleep 600\n")
+        os.chmod(planted, 0o755)
+        subprocess.run(["pkill", "-f", "^" + re.escape(planted) + " serve$"], check=True)
+        wait_for("the backend is checked, replaced and started again",
+                 lambda: sha256(planted) == sha256(binary) and h.ipc("ready") == "yes", 60)
+        assert not os.path.exists(ran), "the swapped-in backend was run"
+        h.stop()
+        print("ok: a backend swapped in while the shell runs is not started after a crash")
+
+        # A build made on this computer, the way `make install` leaves it:
+        # the binary and a note of its checksum. It is the person's own: run,
+        # and never replaced by a download (the release address answers nothing).
+        root = os.path.join(work, "i")
+        os.makedirs(root)
+        plugin = plugin_copy(root, "")
+        os.makedirs(os.path.join(plugin, "bin"))
+        own = os.path.join(plugin, "bin", "omamich")
+        shutil.copy(binary, own)
+        with open(os.path.join(plugin, "bin", ".built-here"), "w") as f:
+            f.write(sha256(own) + "\n")
+        assert check(plugin) == 2
+        h = start(binary, port, root, plugin, f"http://127.0.0.1:{free_port()}", version)
+        harnesses.append(h)
+        wait_for("the local build runs", lambda: h.ipc("ready") == "yes", 60)
+        assert h.ipc("js", "String(service.devCheckout)") == "true"
+        h.stop()
+        # The note no longer matches the file: it is not that build any more,
+        # so it is not run. A folder named target/ makes no difference.
+        os.makedirs(os.path.join(plugin, "target"))
+        ran = os.path.join(root, "ran")
+        os.remove(own)  # a new file, as a replaced one would be
+        with open(own, "w") as f:
+            f.write(f"#!/bin/sh\necho x >> {ran}\necho 'omamich {version} (planted)'\n")
+        os.chmod(own, 0o755)
+        assert check(plugin) == 5, "no pins in this copy, and not the local build"
+        os.makedirs(root + "-again")
+        h = start(binary, port, root + "-again", plugin, f"http://127.0.0.1:{free_port()}", version)
+        harnesses.append(h)
+        wait_for("it is refused", lambda: h.ipc("js", "service ? service.backendState : ''") == "failed", 60)
+        assert not os.path.exists(ran), "a backend that is neither pinned nor built here was run"
+        h.stop()
+        print("ok: a build made here runs; a changed file beside its note, or a target/ folder, does not")
+
+        # A fetch that reports success but leaves something else in bin/:
+        # reported once, not downloaded again and again.
+        root = os.path.join(work, "j")
+        os.makedirs(root)
+        plugin = plugin_copy(root, pin)
+        script = os.path.join(plugin, "scripts", "fetch-backend.sh")
+        count = os.path.join(root, "fetches")
+        with open(script, "w") as f:
+            f.write(f"#!/usr/bin/env bash\n[[ $1 == --check ]] && exit 1\necho x >> {count}\nexit 0\n")
+        h = start(binary, port, root, plugin, url, version)
+        harnesses.append(h)
+        wait_for("the mismatch is reported", lambda: h.ipc("js", "service ? service.backendState : ''") == "failed", 60)
+        assert "does not match" in h.ipc("js", "service.backendMessage")
+        time.sleep(2)
+        assert open(count).read().count("x") == 1, "the download was repeated"
+        h.stop()
+        print("ok: a download that does not produce the pinned backend is reported, once")
 
         # A release that sends more than a backend could be, whether or not it
         # admits the length: dropped at the limit, before any checksum.
@@ -217,7 +369,7 @@ def main():
         script = os.path.join(plugin, "scripts", "fetch-backend.sh")
         marker = os.path.join(root, "fetch.pid")
         with open(script, "w") as f:
-            f.write(f"#!/usr/bin/env bash\necho $$ > {marker}\nexec sleep 600\n")
+            f.write(f"#!/usr/bin/env bash\n[[ $1 == --check ]] && exit 1\necho $$ > {marker}\nexec sleep 600\n")
         h = start(binary, port, root, plugin, f"{hostile_url}/slow", version, OMAMICH_FETCH_MAX_SECONDS="1")
         harnesses.append(h)
         wait_for("the watchdog gives up", lambda: h.ipc("js", "service ? service.backendState : ''") == "failed", 40)

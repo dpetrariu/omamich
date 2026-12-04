@@ -24,17 +24,9 @@ elif [[ -e "$install_path" || -L "$install_path" ]]; then
 else
   ln -s "$project_dir" "$install_path"
 fi
-apps="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
-mkdir -p "$apps"
-install -m 644 "$project_dir/setup/omamich.desktop" "$apps/omamich.desktop"
-# NoDisplay and no default handler: it only adds an "Open with" choice.
-sed "s|OMAMICH_DIR|$project_dir|" "$project_dir/setup/omamich-upload.desktop" > "$apps/omamich-upload.desktop"
-# The launcher icon, by name, from the user icon theme.
-icons="${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/scalable/apps"
-mkdir -p "$icons"
-install -m 644 "$project_dir/ui/assets/icon.svg" "$icons/omamich.svg"
-gtk-update-icon-cache -q -t "${icons%/scalable/apps}" 2>/dev/null || true
-update-desktop-database "$apps" 2>/dev/null || true
+# The launcher entry, the "Open with" entry and the icon. Files of the person's
+# own under those names are kept (the script names them).
+"$project_dir/scripts/install-launcher.sh" >/dev/null
 omarchy-shell shell rescanPlugins
 # The rescan finishes after the call returns; until then enable reports the plugin unknown.
 for try in {1..20}; do

@@ -1,26 +1,56 @@
 #!/usr/bin/env bash
-# Download the prebuilt backend that matches this plugin's version into bin/.
+# Make bin/omamich the prebuilt backend that matches this plugin's version.
 #
-#   scripts/fetch-backend.sh [VERSION]
+#   scripts/fetch-backend.sh [VERSION]          install it, downloading if needed
+#   scripts/fetch-backend.sh --check [VERSION]  only say whether it is installed
 #
-# The archive must match the checksum committed in backend.sha256, not one
-# fetched next to it: whoever could replace a release's files could replace its
-# SHA256SUMS too, but not this repository's history. The binary must then report
-# the expected version before it replaces bin/omamich.
+# backend.sha256, committed in this repository, names two checksums for each
+# build: the release archive's and the binary's inside it. Neither comes from
+# the release itself: whoever could replace a release's files could replace its
+# SHA256SUMS too, but not this repository's history.
+#
+# A backend already in bin/ is compared with the binary's checksum, without
+# running it. Only one that matches is used; anything else (an older version, a
+# file from somewhere else) is replaced by a fresh download and never executed.
+#
+# The one other backend the plugin accepts is a build made on this computer:
+# `make install` (and so `install.sh --build`) notes the checksum of what it
+# built in bin/.built-here, and a backend that still matches that note is the
+# person's own build. Installing the prebuilt backend removes the note.
+#
+# --check only reports, and runs nothing: 0 the pinned backend is installed,
+# 2 a build made here is, 1 neither.
 #
 # The download is bounded before anything is checked: it may not grow past
 # OMAMICH_FETCH_MAX_BYTES (64 MiB; a release archive is about 5 MB) and the
 # whole of it, retries and the GitHub CLI fallback included, may not take longer
 # than OMAMICH_FETCH_MAX_SECONDS (300). A response that is too large or never
-# ends is dropped there, not left to fill the temporary folder. Exit codes:
-# 3 unsupported machine, 4 download failed (too large and too slow included),
-# 5 checksum mismatch or no checksum, 6 wrong binary.
+# ends is dropped there, not left to fill the temporary folder. The archive
+# must then match its checksum and the binary in it the binary's. This script
+# never runs the backend.
+# Exit codes: 3 unsupported machine, 4 download failed (too large and too slow
+# included), 5 checksum mismatch or no checksum, 6 no valid version.
 set -euo pipefail
+
+check_only=false
+if [[ "${1:-}" == --check ]]; then
+  check_only=true
+  shift
+fi
 
 dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 version="${1:-$(sed -n 's/^ *"version": *"\([^"]*\)".*/\1/p' "$dir/manifest.json" | head -1)}"
 repo="${OMAMICH_GITHUB:-dpetrariu/omamich}"
 [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "No valid version in manifest.json" >&2; exit 6; }
+
+sum() { sha256sum < "$1" | cut -d' ' -f1; }
+
+# A build made here: bin/omamich is still what `make install` put there.
+built="$dir/bin/.built-here"
+if $check_only && [[ -f "$dir/bin/omamich" && -f "$built" ]]; then
+  noted="$(head -c 64 "$built")"
+  [[ "$noted" =~ ^[0-9a-f]{64}$ && "$(sum "$dir/bin/omamich")" == "$noted" ]] && exit 2
+fi
 
 case "$(uname -m)" in
   x86_64|amd64) arch=x86_64 ;;
@@ -28,12 +58,30 @@ case "$(uname -m)" in
   *) echo "No prebuilt backend for $(uname -m); build it with ./install.sh --build" >&2; exit 3 ;;
 esac
 
-asset="omamich-$version-linux-$arch.tar.gz"
-expected="$(awk -v asset="$asset" '$1 !~ /^#/ && $2 == asset { print $1 }' "$dir/backend.sha256" 2>/dev/null | head -1)"
-if [[ ! "$expected" =~ ^[0-9a-f]{64}$ ]]; then
+binary="omamich-$version-linux-$arch"
+asset="$binary.tar.gz"
+[[ -f "$dir/backend.sha256" ]] || { echo "backend.sha256 is missing from $dir; build the backend with ./install.sh --build" >&2; exit 5; }
+pinned() {
+  awk -v name="$1" '$1 !~ /^#/ && $2 == name { print $1 }' "$dir/backend.sha256" 2>/dev/null | head -1
+}
+expected="$(pinned "$asset")"
+expected_binary="$(pinned "$binary")"
+if [[ ! "$expected" =~ ^[0-9a-f]{64}$ || ! "$expected_binary" =~ ^[0-9a-f]{64}$ ]]; then
   echo "backend.sha256 has no checksum for $asset; build it with ./install.sh --build" >&2
   exit 5
 fi
+
+# Is this file the pinned binary? Read, never run.
+is_pinned() {
+  [[ -f "$1" ]] && [[ "$(sum "$1")" == "$expected_binary" ]]
+}
+if is_pinned "$dir/bin/omamich"; then
+  $check_only || rm -f "$built"
+  $check_only || echo "The omamich $version backend ($arch) is already installed"
+  exit 0
+fi
+$check_only && exit 1
+
 # OMAMICH_RELEASES_URL points at a mirror (or a test server) laid out like
 # GitHub's: <url>/v<version>/<asset>.
 base="${OMAMICH_RELEASES_URL:-https://github.com/$repo/releases/download}/v$version"
@@ -106,13 +154,14 @@ if ! printf '%s  %s\n' "$expected" "$asset" | (cd "$tmp" && sha256sum --check --
   exit 5
 fi
 
-tar -xzf "$tmp/$asset" -C "$tmp" omamich
-if ! "$tmp/omamich" version | grep -q "^omamich $version "; then
-  echo "The downloaded backend is not version $version" >&2
-  exit 6
+mkdir "$tmp/unpacked"
+tar -xzf "$tmp/$asset" -C "$tmp/unpacked" --no-same-owner --no-same-permissions omamich
+if [[ -L "$tmp/unpacked/omamich" ]] || ! is_pinned "$tmp/unpacked/omamich"; then
+  echo "The backend inside $asset does not match the checksum in backend.sha256" >&2
+  exit 5
 fi
-
 mkdir -p "$dir/bin"
-install -m 755 "$tmp/omamich" "$dir/bin/.omamich.new"
+install -m 755 "$tmp/unpacked/omamich" "$dir/bin/.omamich.new"
 mv -f "$dir/bin/.omamich.new" "$dir/bin/omamich"
+rm -f "$built"
 echo "Installed the omamich $version backend ($arch)"

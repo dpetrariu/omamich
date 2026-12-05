@@ -1,8 +1,8 @@
-# The prebuilt backends of v0.1.9, as the Release workflow built them from build-v0.1.9 (0eef80a).
+# The prebuilt backends of v0.1.10, as the Release workflow built them from build-v0.1.10 (f8ae1e7).
 # For each machine: the release archive, and the binary inside it. scripts/fetch-backend.sh
 # installs a download only if both match, and uses an installed backend only if it matches
 # the binary's line. scripts/release.sh writes this file after each release.
-40aa429968a941bb5e50b7c7bcf59e02c88fd6405de4e6bdef54deaeff7b73e5  omamich-0.1.9-linux-aarch64.tar.gz
-f31350b6468e7377563fd1c5c28c1ba742fdee4030dacc9f63e695cae8306a61  omamich-0.1.9-linux-aarch64
-e08febc7d05184c5f2b030e51e85f14fec3551770b89e0c9074a31516237ef63  omamich-0.1.9-linux-x86_64.tar.gz
-541a4c8e39b37cb5f543300ed5788cc0a445309c19ad04fc9b65e78295234b28  omamich-0.1.9-linux-x86_64
+4fddee4c23509a46635ef8bf1baba2c3c98333a518fd7eee7d6c43bb3609c0a1  omamich-0.1.10-linux-aarch64.tar.gz
+c0ac7e4257cc6ff84c21fa83700b093752a6dbb1fd8db16d50d5c9c45082f7b8  omamich-0.1.10-linux-aarch64
+73430d313323b2eb749531dfe70a7a23e862a999fbd563e57a9e94072c12aa9f  omamich-0.1.10-linux-x86_64.tar.gz
+5fea713c61663796be6f2a8779f582cf89e56362f9c110031e20fd4096073f5f  omamich-0.1.10-linux-x86_64

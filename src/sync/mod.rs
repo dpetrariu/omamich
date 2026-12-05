@@ -1106,10 +1106,18 @@ impl Engine {
                         // and date it had, and still the same bytes. One
                         // changed or replaced since is the person's now, and
                         // stays. What was read is what is then moved.
-                        let Some(seen) = downloaded_file(&dir, path, record) else {
-                            self.event("failed", &record.path, "Removed from the album, but the file here changed since it was downloaded, so it was kept");
-                            let _ = self.index.remove(&record.path);
-                            continue;
+                        let seen = match downloaded_file(&dir, path, record) {
+                            Ok(Some(seen)) => seen,
+                            Ok(None) => {
+                                self.event("failed", &record.path, "Removed from the album, but the file here changed since it was downloaded, so it was kept");
+                                let _ = self.index.remove(&record.path);
+                                continue;
+                            }
+                            // Not known to have changed: kept, and still on record.
+                            Err(err) => {
+                                self.event("failed", &record.path, &format!("Removed from the album, but the file here could not be checked ({err}), so it was kept"));
+                                continue;
+                            }
                         };
                         match files::move_to_trash(path, &seen) {
                             Ok(_) => self.event("trashed", &record.path, "Removed from the album, moved to the trash here"),
@@ -1394,17 +1402,22 @@ fn mass_deletion(count: usize, total: usize) -> bool {
 
 /// The file at `path`, if it is still the one `record` was written for: the
 /// size and date noted then, and the same bytes. Read through one open file,
-/// which is looked at again once it has been read to the end.
-fn downloaded_file(dir: &Path, path: &Path, record: &FileRecord) -> Option<files::Seen> {
-    let mut file = files::open_source(Some(dir), path).ok()?;
-    let meta = file.metadata().ok()?;
+/// which is looked at again once it has been read to the end. `Ok(None)` is a
+/// file that changed; an error is one that could not be read, or a record
+/// with no checksum to compare with, and says nothing about the file.
+fn downloaded_file(dir: &Path, path: &Path, record: &FileRecord) -> std::io::Result<Option<files::Seen>> {
+    let mut file = files::open_source(Some(dir), path)?;
+    let meta = file.metadata()?;
     let seen = files::Seen::of(&meta);
-    if !meta.is_file() || seen.len as i64 != record.size || seen.mtime != record.mtime || record.checksum.is_empty() {
-        return None;
+    if !meta.is_file() || seen.len as i64 != record.size || seen.mtime != record.mtime {
+        return Ok(None);
     }
-    let sum = files::sha1_of(&mut file).ok()?;
-    let after = files::Seen::of(&file.metadata().ok()?);
-    (sum.eq_ignore_ascii_case(&record.checksum) && after == seen).then_some(seen)
+    if record.checksum.is_empty() {
+        return Err(std::io::Error::other("no checksum was recorded for it"));
+    }
+    let sum = files::sha1_of(&mut file)?;
+    let after = files::Seen::of(&file.metadata()?);
+    Ok((sum.eq_ignore_ascii_case(&record.checksum) && after == seen).then_some(seen))
 }
 
 /// An album that answers with nothing where there were several photos is a

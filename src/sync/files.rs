@@ -344,9 +344,11 @@ fn rename_only_noreplace(from: &Path, to: &Path) -> std::io::Result<()> {
 /// and the name is unlinked only while it still leads to the file copied.
 fn move_by_copy(from: &Path, to: &Path, want: Option<&Seen>) -> std::io::Result<()> {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
-    let mut source = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(from)?;
-    let copying = Seen::of(&source.metadata()?);
-    if want.is_some_and(|w| *w != copying) {
+    // Never a link, and never waiting on a pipe put under the name.
+    let mut source = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(from)?;
+    let opened = source.metadata()?;
+    let copying = Seen::of(&opened);
+    if !opened.is_file() || want.is_some_and(|w| *w != copying) {
         return Err(changed());
     }
     let mut target = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(to)?;
@@ -354,12 +356,16 @@ fn move_by_copy(from: &Path, to: &Path, want: Option<&Seen>) -> std::io::Result<
     // The copy keeps the file's permissions (it is made private first, and
     // opened up only once it is whole), and is the only one left at the end:
     // if the original cannot be removed, the copy goes instead.
+    // The original goes only if it is still the file that was opened, under
+    // its name, and as long and as old as when the copy began: one written
+    // to meanwhile stays, and the copy of it is taken back.
     let copied = std::io::copy(&mut source, &mut target)
-        .and_then(|_| source.metadata())
+        .and_then(|n| source.metadata().map(|m| (n, m)))
+        .and_then(|(n, m)| if n == copying.len && Seen::of(&m) == copying { Ok(m) } else { Err(changed()) })
         .and_then(|m| target.set_permissions(std::fs::Permissions::from_mode(m.mode() & 0o777)))
         .and_then(|_| target.sync_all())
         .and_then(|_| match std::fs::symlink_metadata(from) {
-            Ok(now) if Seen::of(&now).same_file(&copying) => std::fs::remove_file(from),
+            Ok(now) if Seen::of(&now) == copying => std::fs::remove_file(from),
             Ok(_) => Err(changed()),
             Err(err) => Err(err),
         });
@@ -407,10 +413,6 @@ impl Seen {
         use std::os::unix::fs::MetadataExt;
         Seen { device: meta.dev(), inode: meta.ino(), len: meta.len(), mtime: mtime_secs(meta) }
     }
-
-    fn same_file(&self, other: &Seen) -> bool {
-        (self.device, self.inode) == (other.device, other.inode)
-    }
 }
 
 fn changed() -> std::io::Error {
@@ -436,10 +438,16 @@ fn move_seen_noreplace(from: &Path, to: &Path, want: &Seen) -> std::io::Result<(
             }
         }
         Err(err) if matches!(err.raw_os_error(), Some(libc::EINVAL) | Some(libc::ENOSYS)) => match std::fs::hard_link(from, to) {
-            Ok(()) if arrived(to) => {
-                let _ = std::fs::remove_file(from);
-                Ok(())
-            }
+            // The old name goes only while it still leads to that file. If
+            // it does not (something else has the name now) or cannot be
+            // removed, the new name is taken back and nothing is in the trash.
+            Ok(()) if arrived(to) && arrived(from) => match std::fs::remove_file(from) {
+                Ok(()) => Ok(()),
+                Err(err) => {
+                    let _ = std::fs::remove_file(to);
+                    Err(err)
+                }
+            },
             Ok(()) => {
                 let _ = std::fs::remove_file(to);
                 Err(changed())
@@ -638,6 +646,16 @@ mod tests {
         assert!(trash_into(&trash, &photo, &looked).is_err());
         assert_eq!(std::fs::read(&photo).unwrap(), b"mine now, and longer");
         assert_eq!(std::fs::read_dir(trash.join("files")).unwrap().count(), 0);
+        // A file written to while it is copied (same file, longer at the
+        // end) stays, and no copy of it is left.
+        let grows = dir.path().join("grows.jpg");
+        std::fs::write(&grows, b"as it was").unwrap();
+        let mut stale = seen(&grows);
+        stale.len -= 1;
+        assert!(move_by_copy(&grows, &dir.path().join("copy.jpg"), None).is_ok());
+        std::fs::write(&grows, b"as it was").unwrap();
+        assert!(move_by_copy(&grows, &dir.path().join("copy2.jpg"), Some(&stale)).is_err());
+        assert!(grows.exists() && !dir.path().join("copy2.jpg").exists());
         // The copying move (another drive) takes only that file too.
         let looked = seen(&dir.path().join("aside"));
         assert!(move_by_copy(&photo, &dir.path().join("b.jpg"), Some(&looked)).is_err());

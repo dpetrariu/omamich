@@ -29,12 +29,12 @@ Your [Immich](https://immich.app) photo library in a native Omarchy window, plus
 You need [Omarchy](https://omarchy.org) 4 or later (Omamich is a plugin for its Quickshell-based shell) and an [Immich](https://immich.app) server. It runs on x86_64 and ARM.
 
 <!-- install:begin -->
-These lines install Omamich 0.1.8. They download the installer from one exact commit, check it against its checksum, and run it only if it matches:
+These lines install Omamich 0.1.9. They download the installer from one exact commit, check it against its checksum, and run it only if it matches:
 
 ```bash
-curl -fsSL -o omamich-install.sh https://raw.githubusercontent.com/dpetrariu/omamich/29bff23b81f9fa152e355e4a02dc7de6919f66d6/install.sh
-echo "d3531c3be3b6e1174d67aa365ca019cf77ff34af4753e9014245040acc4d47d9  omamich-install.sh" | sha256sum --check \
-  && OMAMICH_COMMIT=29bff23b81f9fa152e355e4a02dc7de6919f66d6 bash omamich-install.sh
+curl -fsSL -o omamich-install.sh https://raw.githubusercontent.com/dpetrariu/omamich/9f92d2966ddbcac7c82ea9ad7d22fc3221bcb9c9/install.sh
+echo "14c8d834b60ea024cd9a2e44485e3e1357fee28eff917d9d84bdbab3f441739b  omamich-install.sh" | sha256sum --check \
+  && OMAMICH_COMMIT=9f92d2966ddbcac7c82ea9ad7d22fc3221bcb9c9 bash omamich-install.sh
 ```
 
 Prefer to look first? Clone that same commit and run the installer from the checkout, which then installs from that folder:
@@ -42,7 +42,7 @@ Prefer to look first? Clone that same commit and run the installer from the chec
 ```bash
 git clone https://github.com/dpetrariu/omamich.git
 cd omamich
-git checkout --detach 29bff23b81f9fa152e355e4a02dc7de6919f66d6
+git checkout --detach 9f92d2966ddbcac7c82ea9ad7d22fc3221bcb9c9
 ./install.sh
 ```
 <!-- install:end -->

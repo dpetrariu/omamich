@@ -9,9 +9,12 @@ purge=false
 [[ "${1:-}" == "--purge" ]] && purge=true
 
 project_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-config="${XDG_CONFIG_HOME:-$HOME/.config}"
-data="${XDG_DATA_HOME:-$HOME/.local/share}"
-cache="${XDG_CACHE_HOME:-$HOME/.cache}"
+# Only absolute folders, as the backend reads them: a relative XDG_*_HOME is
+# not where anything of Omamich's is, and must not aim the removal below at
+# whatever folder this happens to run in.
+config="${XDG_CONFIG_HOME:-}"; [[ "$config" == /* ]] || config="$HOME/.config"
+data="${XDG_DATA_HOME:-}"; [[ "$data" == /* ]] || data="$HOME/.local/share"
+cache="${XDG_CACHE_HOME:-}"; [[ "$cache" == /* ]] || cache="$HOME/.cache"
 
 if command -v omarchy >/dev/null; then
   omarchy plugin disable dpetrariu.omamich >/dev/null 2>&1 || true
@@ -30,14 +33,19 @@ command -v omarchy-shell >/dev/null && omarchy-shell shell rescanPlugins >/dev/n
 
 if $purge; then
   for folder in "$config/omamich" "$data/omamich" "$cache/omamich"; do
-    # Never the code itself, wherever it was cloned.
-    [[ "$(readlink -f "$folder")" == "$project_dir" ]] && continue
+    # Never the code itself, wherever it was cloned: not the folder that is
+    # the checkout, and not one that holds it.
+    real="$(readlink -m "$folder")" || continue
+    [[ "$real" == "$project_dir" || "$project_dir" == "$real"/* ]] && continue
     rm -rf "$folder"
   done
-  if command -v secret-tool >/dev/null; then
-    secret-tool clear service omamich account api_key 2>/dev/null || true
+  echo "Removed Omamich, its settings, sync index and cache."
+  # The saved API key: said to be gone only if the keyring could be reached.
+  if command -v secret-tool >/dev/null && secret-tool clear service omamich account api_key 2>/dev/null; then
+    echo "The saved API key was removed from your keyring."
+  else
+    echo "The saved API key may still be in your keyring (secret-tool is missing or the keyring is locked); remove it in your keyring manager."
   fi
-  echo "Removed Omamich, its settings, sync index, cache and saved API key."
 else
   echo "Removed Omamich from Omarchy. Settings are kept in $config/omamich; run with --purge to delete them."
 fi

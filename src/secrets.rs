@@ -67,10 +67,12 @@ fn sandboxed() -> bool {
     std::env::var_os("OMAMICH_HOME").is_some()
 }
 
-pub async fn load(paths: &Paths) -> Option<String> {
+/// The saved key and where it was found, so Settings says the truth about
+/// where it is kept.
+pub async fn load(paths: &Paths) -> Option<(String, &'static str)> {
     let found = if sandboxed() { Ok(None) } else { lookup(SERVICE).await };
     match found {
-        Ok(Some(key)) => return Some(key),
+        Ok(Some(key)) => return Some((key, Storage::Keyring.as_str())),
         Ok(None) => {}
         Err(err) => eprintln!("omamich: {err}"),
     }
@@ -78,6 +80,7 @@ pub async fn load(paths: &Paths) -> Option<String> {
         .ok()
         .map(|text| clean_key(&text))
         .filter(|key| !key.is_empty())
+        .map(|key| (key, Storage::File.as_str()))
 }
 
 pub async fn store(paths: &Paths, key: &str) -> Result<Storage> {

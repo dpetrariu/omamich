@@ -77,6 +77,10 @@ struct State {
     scanning: usize,
     scan_note: String,
     downloading: bool,
+    /// Album downloads that failed: how often, and when to try again
+    /// (asset id → count, unix seconds). A file that keeps failing is asked
+    /// for less and less often instead of every few minutes for ever.
+    download_failures: HashMap<String, (u32, i64)>,
     uploaded: u64,
     duplicates: u64,
     downloaded: u64,
@@ -1010,6 +1014,7 @@ impl Engine {
         let local_sums: HashSet<&str> = records.iter().map(|r| r.checksum.as_str()).filter(|s| !s.is_empty()).collect();
         let local_assets: HashSet<&str> = records.iter().map(|r| r.asset_id.as_str()).filter(|s| !s.is_empty()).collect();
         let dir = PathBuf::from(&folder.path);
+        files::clear_stale_parts(&dir);
         if !dir.is_dir() {
             // A missing folder is only created the first time; later it more
             // likely means a drive that is not mounted.
@@ -1025,15 +1030,22 @@ impl Engine {
             if local_sums.contains(asset.checksum_hex.as_str()) || local_assets.contains(asset.id.as_str()) {
                 continue;
             }
-            if self.state.lock().unwrap().manual_pause {
-                break;
+            {
+                let state = self.state.lock().unwrap();
+                if state.manual_pause {
+                    break;
+                }
+                if state.download_failures.get(&asset.id).is_some_and(|(_, again)| now() < *again) {
+                    continue;
+                }
             }
             let target = files::unique_path(&dir, &asset.file_name);
             let (active_id, progress) = self.begin(asset.file_name.clone(), "download", 0);
             let result = remote::download(&self.immich, &asset.id, &target, Some(progress)).await;
             self.end(active_id);
             match result {
-                Ok(_) => {
+                Ok(target) => {
+                    self.state.lock().unwrap().download_failures.remove(&asset.id);
                     let meta = std::fs::metadata(&target)?;
                     self.index.put(&FileRecord {
                         path: target.to_string_lossy().into_owned(),
@@ -1053,7 +1065,18 @@ impl Engine {
                     }
                     self.event("downloaded", &target.to_string_lossy(), "Downloaded from the album");
                 }
-                Err(err) => self.event("failed", &asset.file_name, &format!("Download failed: {}", err.message)),
+                Err(err) => {
+                    self.event("failed", &asset.file_name, &format!("Download failed: {}", err.message));
+                    // A full drive fails every file the same way: stop here,
+                    // and look again at the next pass.
+                    if remote::out_of_space(&err) {
+                        return Err(err);
+                    }
+                    let mut state = self.state.lock().unwrap();
+                    let entry = state.download_failures.entry(asset.id.clone()).or_insert((0, 0));
+                    entry.0 += 1;
+                    entry.1 = now() + (300i64 << entry.0.min(8)).min(86_400);
+                }
             }
         }
         let current: HashSet<String> = assets.iter().map(|a| a.id.clone()).collect();
@@ -1067,7 +1090,7 @@ impl Engine {
                     .iter()
                     .filter(|r| !r.asset_id.is_empty() && previous.contains(&r.asset_id) && !current.contains(&r.asset_id))
                     .collect();
-                if mass_deletion(removed.len(), previous.len()) {
+                if !removed.is_empty() && (mass_deletion(removed.len(), previous.len()) || album_emptied(current.len(), previous.len())) {
                     self.event(
                         "failed",
                         &folder.path,
@@ -1078,6 +1101,18 @@ impl Engine {
                 for record in removed {
                     let path = Path::new(&record.path);
                     if path.exists() {
+                        // Only the file that was downloaded: reached without
+                        // a link on the way from the folder, and still the
+                        // size and date it had. One changed or replaced
+                        // since is the person's now, and stays.
+                        let same = files::open_source(Some(&dir), path)
+                            .and_then(|f| f.metadata())
+                            .is_ok_and(|m| m.is_file() && m.len() as i64 == record.size && files::mtime_secs(&m) == record.mtime);
+                        if !same {
+                            self.event("failed", &record.path, "Removed from the album, but the file here changed since it was downloaded, so it was kept");
+                            let _ = self.index.remove(&record.path);
+                            continue;
+                        }
                         match files::move_to_trash(path) {
                             Ok(_) => self.event("trashed", &record.path, "Removed from the album, moved to the trash here"),
                             Err(err) => {
@@ -1359,6 +1394,13 @@ fn mass_deletion(count: usize, total: usize) -> bool {
     count > 20 && count * 4 > total
 }
 
+/// An album that answers with nothing where there were several photos is a
+/// mistake somewhere far more often than a person emptying it: the files
+/// here are kept, whatever the album's size.
+fn album_emptied(now: usize, before: usize) -> bool {
+    now == 0 && before > 3
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1379,6 +1421,10 @@ mod tests {
         assert!(!mass_deletion(21, 1000));
         assert!(mass_deletion(30, 100));
         assert!(mass_deletion(100, 100));
+        // An album that answers with nothing, where there were several.
+        assert!(album_emptied(0, 5));
+        assert!(!album_emptied(0, 3));
+        assert!(!album_emptied(1, 5));
     }
 
     #[test]

@@ -273,8 +273,8 @@ pub async fn asset_download(app: &App, params: &Value) -> Result<Value> {
         let asset = app.immich.get(&format!("/api/assets/{id}")).await?;
         let name = crate::sync::files::safe_file_name(asset.get("originalFileName").and_then(|v| v.as_str()).unwrap_or("photo"));
         let target = crate::sync::files::unique_path(&dir, &name);
-        crate::sync::remote::download(&app.immich, &id, &target, None).await?;
-        saved.push(target.to_string_lossy().into_owned());
+        let saved_as = crate::sync::remote::download(&app.immich, &id, &target, None).await?;
+        saved.push(saved_as.to_string_lossy().into_owned());
     }
     Ok(json!({ "paths": saved, "directory": dir.to_string_lossy() }))
 }
@@ -582,7 +582,9 @@ pub async fn face_reassign(app: &App, params: &Value) -> Result<Value> {
                 return Err(Error::invalid("Pick a person or type a name"));
             }
             let person = app.immich.post("/api/people", json!({ "name": name })).await?;
-            person.get("id").and_then(|v| v.as_str()).map(str::to_string).ok_or_else(|| Error::new(crate::error::SERVER, "Immich did not create the person"))?
+            let created = person.get("id").and_then(|v| v.as_str()).ok_or_else(|| Error::new(crate::error::SERVER, "Immich did not create the person"))?;
+            // The server's word goes into a path next: an id, or nothing.
+            require_id(created).map_err(|_| Error::new(crate::error::SERVER, "Immich did not create the person"))?.to_string()
         }
         id => require_id(id)?.to_string(),
     };

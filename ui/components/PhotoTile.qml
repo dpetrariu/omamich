@@ -1,6 +1,7 @@
 import QtQuick
 import QtQuick.Window
 import "../lib/Thumbhash.js" as Thumbhash
+import "../lib/Format.js" as Format
 
 // One photo in the grid. The average colour from its ThumbHash stands in until
 // the thumbnail arrives; badges say video, live, favourite and stack without
@@ -49,7 +50,7 @@ Item {
       id: image
       anchors.fill: parent
       source: !root.asset ? ""
-        : root.asset.localPath ? (root.asset.isImage ? "file://" + root.asset.localPath : "")
+        : root.asset.localPath ? (root.asset.isImage ? Format.fileUrl(root.asset.localPath) : "")
         : root.service.thumbUrl(root.asset.id, "thumbnail", root.asset.thumbhash)
       fillMode: Image.PreserveAspectCrop
       asynchronous: true

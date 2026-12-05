@@ -266,6 +266,76 @@ def main():
         assert files["broken.jpg"]["syncState"] == "skipped", files["broken.jpg"]
         assert ".hidden" not in "".join(files)
         print("ok: local folder files with their sync state")
+        # Mirrored album removals, and what holds them back.
+        def album_remove(name, ids):
+            album = next(k for k, v in state(port)["albumDetails"].items() if v["name"] == name)
+            req = urllib.request.Request(f"http://127.0.0.1:{port}/api/albums/{album}/assets", data=json.dumps({"ids": ids}).encode(),
+                                         headers={"x-api-key": KEY, "Content-Type": "application/json"}, method="DELETE")
+            urllib.request.urlopen(req).read()
+
+        def events(kind):
+            return [e for e in backend.call("sync.status")["events"] if e["kind"] == kind]
+
+        # Album passes run when folders change, on a rescan and every few
+        # minutes; a rescan asks for one now.
+        def after_passes(what, check, timeout=60):
+            deadline = time.time() + timeout
+            while time.time() < deadline:
+                backend.call("sync.rescan")
+                time.sleep(3)
+                if check():
+                    print(f"ok: {what}")
+                    return
+            raise AssertionError(f"timed out: {what}")
+
+        small = os.path.join(root, "S")
+        for i in range(7):
+            photo(f"{small}/s{i}.jpg", f"small{i}")
+        backend.call("sync.folderSave", {"folder": {"path": small, "albumName": "Small"}})
+        wait_for("seven photos uploaded", lambda: len(state(port)["albums"].get("Small", [])) == 7, 60)
+        # The uploading folder goes, so nothing puts a photo back into the album.
+        uploader = next(f for f in backend.call("settings.get")["settings"]["sync"]["folders"] if f["path"] == small)
+        backend.call("sync.folderRemove", {"id": uploader["id"]})
+        mirror = os.path.join(root, "E")
+        backend.call("sync.folderSave", {"folder": {"path": mirror, "albumName": "Small", "method": "download", "mirrorRemoteDeletes": True}})
+        after_passes("Small downloaded into E", lambda: os.path.isdir(mirror) and len([n for n in os.listdir(mirror) if not n.startswith(".")]) == 7, 60)
+        backend.call("sync.rescan")
+        time.sleep(6)  # one more pass, so the album as it is now is remembered
+        by_name = {v["name"]: k for k, v in state(port)["assets"].items() if v["name"].startswith("s") and v["name"][1:2].isdigit()}
+        # s0 leaves the album untouched here; s1 leaves it after being edited here.
+        with open(f"{mirror}/s1.jpg", "ab") as f:
+            f.write(b"edited since")
+        album_remove("Small", [by_name["s0.jpg"], by_name["s1.jpg"]])
+        after_passes("the unchanged file goes to the trash", lambda: not os.path.exists(f"{mirror}/s0.jpg"), 60)
+        assert os.path.exists(os.path.join(trash_dir, "s0.jpg")), os.listdir(trash_dir)
+        wait_for("the edited file is reported as kept", lambda: any("changed since" in e["message"] for e in events("failed")), 30)
+        assert os.path.exists(f"{mirror}/s1.jpg"), "a file edited since its download was trashed"
+        assert not os.path.exists(os.path.join(trash_dir, "s1.jpg"))
+        print("ok: a photo removed from the album is trashed here only if the file is unchanged")
+
+        # The album answers empty: the five files left are kept.
+        album_remove("Small", [by_name[f"s{i}.jpg"] for i in range(2, 7)])
+        after_passes("the emptied album is reported", lambda: any("left the album at once" in e["message"] for e in events("failed")), 60)
+        backend.call("sync.rescan")
+        time.sleep(6)
+        assert all(os.path.exists(f"{mirror}/s{i}.jpg") for i in range(2, 7)), sorted(os.listdir(mirror))
+        print("ok: an album that suddenly answers empty trashes nothing here")
+
+        # A partial download a stopped backend left behind is cleared; a
+        # fresh one, and a file that only looks like one, are not.
+        stale = f"{mirror}/.s9.jpg.0123456789abcdef.omamich-part"
+        fresh = f"{mirror}/.s8.jpg.fedcba9876543210.omamich-part"
+        other = f"{mirror}/.notes.omamich-part"
+        for path in (stale, fresh, other):
+            with open(path, "wb") as f:
+                f.write(b"half")
+        long_ago = time.time() - 7200
+        os.utime(stale, (long_ago, long_ago))
+        os.utime(other, (long_ago, long_ago))
+        after_passes("the stale partial file is cleared", lambda: not os.path.exists(stale), 60)
+        assert os.path.exists(fresh) and os.path.exists(other)
+        print("ok: stale partial downloads are cleared, nothing else")
+
         print("all sync checks passed")
     finally:
         if backend:

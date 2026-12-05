@@ -127,6 +127,12 @@ def main():
         wait_for("mock is up", lambda: _ping(port), 10)
         h = Harness(binary, port, root, shots)
         wait_for("the window is up and connected", lambda: h.ipc("ready") == "yes", 30)
+        # The shell lets any program call a function of the panel by name:
+        # only moving around is there, nothing that acts.
+        assert [h.ipc("panel", name) for name in ("open", "close", "navigate")] == ["function"] * 3
+        for name in ("runShortcut", "screenshot", "go", "toggleFavorite", "runSearch", "download", "startDownload", "trash", "copy", "viewerAction"):
+            assert h.ipc("panel", name) == "undefined", f"{name} can be called from outside"
+        print("ok: the panel offers open, close and navigate to other programs, nothing else")
         wait_for("the timeline loads", lambda: h.value("app.activeGrid() ? app.activeGrid().total : 0") == 40, 20)
         time.sleep(1.5)
         h.shot("01-photos")

@@ -13,6 +13,11 @@ use crate::error::{self, Error, Result};
 
 const PING_TIMEOUT: Duration = Duration::from_secs(4);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+/// The most a JSON answer may weigh. A month of a large timeline is a few
+/// megabytes; a server that sends more than this is not answering a question.
+pub const JSON_MAX: usize = 64 * 1024 * 1024;
+/// The most that is read of an answer that only explains a failure.
+const ERROR_MAX: usize = 64 * 1024;
 
 #[derive(Debug, Clone, Default)]
 struct Conn {
@@ -106,9 +111,10 @@ impl Immich {
     async fn ping(&self, base: &str) -> bool {
         let url = format!("{base}/api/server/ping");
         match self.http.get(&url).timeout(PING_TIMEOUT).send().await {
-            Ok(resp) if resp.status().is_success() => resp
-                .json::<Value>()
+            Ok(resp) if resp.status().is_success() => read_body(resp, 64 * 1024, PING_TIMEOUT)
                 .await
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
                 .map(|v| v.get("res").and_then(|r| r.as_str()) == Some("pong"))
                 .unwrap_or(false),
             _ => false,
@@ -189,18 +195,30 @@ impl Immich {
     }
 
     /// A raw response for media, keeping the server's headers. `extra` carries
-    /// Range and conditional headers through unchanged.
+    /// Range and conditional headers through unchanged. The headers must
+    /// arrive within the usual time; the body is the caller's to read, and
+    /// to bound: whole with `read_body`, or as a stream with its own limits.
     pub async fn raw(&self, path: &str, extra: &[(&str, String)]) -> Result<reqwest::Response> {
         let (base, key) = self.base().await?;
         let mut request = self.http.get(format!("{base}{path}")).header("x-api-key", key);
         for (name, value) in extra {
             request = request.header(*name, value);
         }
-        match request.send().await {
+        let sent = match tokio::time::timeout(REQUEST_TIMEOUT, request.send()).await {
+            Ok(sent) => sent,
+            Err(_) => {
+                self.reset_route().await;
+                return Err(Error::new(error::NETWORK, "The Immich server took too long to answer"));
+            }
+        };
+        match sent {
             Ok(response) if response.status().is_success() || response.status() == StatusCode::NOT_MODIFIED => {
                 Ok(response)
             }
-            Ok(response) => Err(status_error(response.status(), &response.text().await.unwrap_or_default())),
+            Ok(response) => {
+                let status = response.status();
+                Err(status_error(status, &error_text(response).await))
+            }
             Err(err) => {
                 self.reset_route().await;
                 Err(network_error(&err))
@@ -260,16 +278,62 @@ pub fn version_text(version: &Value) -> String {
     }
 }
 
+/// A response's body, whole, but never more than `max` bytes of it and never
+/// for longer than `within`: a server that sends without end, or a byte at a
+/// time, is cut off instead of filling memory or holding the caller. What
+/// the server says about the length is checked first, then every piece as it
+/// arrives, because the header can be absent or untrue.
+pub async fn read_body(mut response: reqwest::Response, max: usize, within: Duration) -> Result<Vec<u8>> {
+    let too_large = || Error::new(error::SERVER, "Immich sent more than Omamich accepts for this");
+    if response.content_length().is_some_and(|n| n > max as u64) {
+        return Err(too_large());
+    }
+    let read = async {
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|e| network_error(&e))? {
+            if body.len() + chunk.len() > max {
+                return Err(too_large());
+            }
+            body.extend_from_slice(&chunk);
+        }
+        Ok(body)
+    };
+    match tokio::time::timeout(within, read).await {
+        Ok(body) => body,
+        Err(_) => Err(Error::new(error::NETWORK, "The Immich server took too long to answer")),
+    }
+}
+
+/// The start of a failure's body, for its message. Never the whole of a
+/// large one, and never waited for long.
+async fn error_text(response: reqwest::Response) -> String {
+    let mut response = response;
+    let read = async {
+        let mut body = Vec::new();
+        while body.len() < ERROR_MAX {
+            match response.chunk().await {
+                Ok(Some(chunk)) => body.extend_from_slice(&chunk[..chunk.len().min(ERROR_MAX - body.len())]),
+                _ => break,
+            }
+        }
+        body
+    };
+    let body = tokio::time::timeout(Duration::from_secs(10), read).await.unwrap_or_default();
+    String::from_utf8_lossy(&body).into_owned()
+}
+
 pub async fn read_json(response: reqwest::Response) -> Result<Value> {
     let status = response.status();
-    let text = response.text().await.map_err(|e| network_error(&e))?;
     if !status.is_success() {
-        return Err(status_error(status, &text));
+        return Err(status_error(status, &error_text(response).await));
     }
-    if text.trim().is_empty() {
+    // Most requests carry their own deadline (connecting through the last
+    // byte of the body); this one holds for those that cannot, like an upload.
+    let bytes = read_body(response, JSON_MAX, REQUEST_TIMEOUT).await?;
+    if bytes.iter().all(|b| b.is_ascii_whitespace()) {
         return Ok(Value::Null);
     }
-    serde_json::from_str(&text).map_err(|_| Error::new(error::SERVER, "Immich sent a response Omamich could not read"))
+    serde_json::from_slice(&bytes).map_err(|_| Error::new(error::SERVER, "Immich sent a response Omamich could not read"))
 }
 
 fn server_message(body: &str) -> Option<String> {
@@ -323,7 +387,13 @@ pub fn network_error(err: &reqwest::Error) -> Error {
     } else if err.is_connect() {
         Error::new(error::NETWORK, "Could not reach the Immich server")
     } else {
-        Error::new(error::NETWORK, format!("Network problem: {err}"))
+        // Without the URL: the message is shown, logged and can end up in a
+        // diagnostics bundle, which promises to leave server addresses out.
+        let mut text = err.to_string();
+        if let Some(url) = err.url() {
+            text = text.replace(&format!(" for url ({url})"), "").replace(url.as_str(), "the server");
+        }
+        Error::new(error::NETWORK, format!("Network problem: {text}"))
     }
 }
 

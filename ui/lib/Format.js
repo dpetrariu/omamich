@@ -8,6 +8,14 @@ var SHORT_MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep
 var DAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
 
 // A cache-busting token for a media URL: only letters and digits survive.
+// The file: URL of a path on this computer. Every part is encoded, so a
+// name containing %, # or ? (names come from the server and from synced
+// folders) stays the name of that one file for whoever receives the URL,
+// and is never read as an escape, a fragment or a query.
+function fileUrl(path) {
+  return "file://" + String(path || "").split("/").map(encodeURIComponent).join("/")
+}
+
 function versionOf(value) {
   return String(value === undefined || value === null ? "" : value).replace(/[^A-Za-z0-9]/g, "").slice(0, 24)
 }

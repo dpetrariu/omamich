@@ -156,7 +156,7 @@ Item {
       id: preview
       anchors.fill: parent
       visible: !root.isVideo && !full.ready && !root.playingLive
-      source: !root.asset || root.isVideo ? "" : root.isLocal ? "file://" + root.asset.localPath
+      source: !root.asset || root.isVideo ? "" : root.isLocal ? Format.fileUrl(root.asset.localPath)
         : root.service.thumbUrl(root.asset.id, "preview", root.asset.thumbhash)
       sourceSize.width: root.isLocal ? 2560 : 0
       fillMode: Image.PreserveAspectFit
@@ -206,7 +206,7 @@ Item {
       id: player
       videoOutput: videoOut
       audioOutput: AudioOutput { id: audio; volume: 0.9; muted: root.playingLive }
-      source: !root.asset ? "" : root.isVideo ? (root.isLocal ? "file://" + root.asset.localPath : root.service.videoUrl(root.asset.id))
+      source: !root.asset ? "" : root.isVideo ? (root.isLocal ? Format.fileUrl(root.asset.localPath) : root.service.videoUrl(root.asset.id))
         : root.playingLive ? root.service.videoUrl(root.asset.livePhotoVideoId) : ""
       onSourceChanged: {
         root.videoError = ""

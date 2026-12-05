@@ -109,11 +109,11 @@ Item {
       Text { text: "Home address (LAN)"; color: root.theme.dim; font.family: root.theme.font; font.pixelSize: root.theme.small }
       TextField { id: lan; width: parent.width; placeholderText: "http://192.168.1.10:2283"; font.family: root.theme.font; font.pixelSize: root.theme.body }
       Text { visible: Format.plainOverInternet(lan.text); width: parent.width; wrapMode: Text.Wrap; text: "Not encrypted: with http:// your API key, which can change your whole library, and your photos cross the internet readable by anyone on the way. Use an https:// address when away from home."; textFormat: Text.PlainText; color: root.theme.urgent; font.family: root.theme.font; font.pixelSize: root.theme.small }
-      Text { visible: !!root.test && !!root.test.lan; text: root.result(root.test ? root.test.lan : null); color: root.test && root.test.lan && root.test.lan.ok ? root.theme.accent : root.theme.urgent; font.family: root.theme.font; font.pixelSize: root.theme.small }
+      Text { visible: !!root.test && !!root.test.lan; text: root.result(root.test ? root.test.lan : null); textFormat: Text.PlainText; color: root.test && root.test.lan && root.test.lan.ok ? root.theme.accent : root.theme.urgent; font.family: root.theme.font; font.pixelSize: root.theme.small }
       Text { text: "Away address (optional)"; color: root.theme.dim; font.family: root.theme.font; font.pixelSize: root.theme.small }
       TextField { id: wan; width: parent.width; placeholderText: "https://photos.example.com"; font.family: root.theme.font; font.pixelSize: root.theme.body }
       Text { id: awayWarning; visible: Format.plainOverInternet(wan.text); width: parent.width; wrapMode: Text.Wrap; text: "Not encrypted: with http:// your API key, which can change your whole library, and your photos cross the internet readable by anyone on the way. Use an https:// address when away from home."; textFormat: Text.PlainText; color: root.theme.urgent; font.family: root.theme.font; font.pixelSize: root.theme.small }
-      Text { visible: !!root.test && !!root.test.wan; text: root.result(root.test ? root.test.wan : null); color: root.test && root.test.wan && root.test.wan.ok ? root.theme.accent : root.theme.urgent; font.family: root.theme.font; font.pixelSize: root.theme.small }
+      Text { visible: !!root.test && !!root.test.wan; text: root.result(root.test ? root.test.wan : null); textFormat: Text.PlainText; color: root.test && root.test.wan && root.test.wan.ok ? root.theme.accent : root.theme.urgent; font.family: root.theme.font; font.pixelSize: root.theme.small }
       Text { text: "API key"; color: root.theme.dim; font.family: root.theme.font; font.pixelSize: root.theme.small }
       TextField {
         id: key

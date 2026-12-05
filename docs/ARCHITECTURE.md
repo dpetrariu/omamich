@@ -6,6 +6,7 @@ Omamich follows Omamail's split: QML owns presentation and interaction, a Rust p
 
 - `ui/Service.qml` — constructed by the shell at startup and kept for its life. Starts `bin/omamich serve`, holds settings, server overview, statistics, sync status and the shared lists (albums, people, places, tags), builds media URLs, and sends desktop notifications. Folder sync therefore runs whether or not the window is open.
 - `ui/BarWidget.qml` — the bar icon. Reads the service, pushes the widget's settings into it, and toggles the window.
+- `ui/Panel.qml` — what the shell loads as the panel: it holds `App.qml` and offers `open`, `close` and `navigate`, the only functions other programs can call through the shell.
 - `ui/App.qml` — the window. Owns where you are (section, page stack, open photo), the key context, and what every photo action does. Views draw and report; App decides.
 
 ## Backend (`src/`)

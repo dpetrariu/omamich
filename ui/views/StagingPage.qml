@@ -220,7 +220,7 @@ Item {
             anchors.fill: parent
             anchors.margins: t.on ? parent.width * 0.06 : 0
             visible: !!t.item && t.item.isImage
-            source: t.item && t.item.isImage ? "file://" + t.item.path : ""
+            source: t.item && t.item.isImage ? Format.fileUrl(t.item.path) : ""
             fillMode: Image.PreserveAspectCrop
             asynchronous: true
             sourceSize.width: 320

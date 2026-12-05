@@ -62,7 +62,7 @@ async fn serve() -> ExitCode {
 async fn check() -> ExitCode {
     let paths = paths::Paths::from_env();
     let settings = config::Settings::load(&paths);
-    let Some(key) = secrets::load(&paths).await else {
+    let Some((key, _)) = secrets::load(&paths).await else {
         eprintln!("No API key saved. Open Omamich and add one in Settings.");
         return ExitCode::FAILURE;
     };

@@ -47,17 +47,17 @@ git checkout --detach 3af9674fe2a682358bb6832e1b983464d4102e45
 ```
 <!-- install:end -->
 
-The installer checks out that commit into `~/.local/share/omamich-plugin`, downloads the backend built for your machine, adds the plugin to Omarchy with its bar icon and an "Upload to Immich" entry for your file manager, and restarts the shell. The backend is used only if it matches the checksums committed in this repository, both the archive's and the binary's inside it; if none can be installed, the installer stops and says so. Nothing is compiled and no package is installed unless you run it with `--build`, which builds the backend from source and installs a C compiler and Rust if they are missing (pacman then asks for your password).
+The installer checks out that commit into `~/.local/share/omamich-plugin`, downloads the backend built for your machine, adds the plugin to Omarchy with its bar icon and an "Upload to Immich" entry for your file manager, and restarts the shell. The backend is used only if it matches the checksums committed in this repository, both the archive's and the binary's inside it; if none can be installed, the installer stops and says so, and an update that stops this way leaves the version you had exactly as it was. Nothing is compiled and no package is installed unless you run it with `--build`, which builds the backend from source and installs a C compiler and Rust if they are missing (pacman then asks for your password). The one case apart: `./install.sh` run inside a checkout whose backend you built there yourself builds it again, with the tools already on the computer and without installing any.
 
 Already have Omarchy's plugin manager in mind? `omarchy plugin add https://github.com/dpetrariu/omamich.git --enable` works too: the first time the shell loads the plugin, Omamich downloads its backend by itself (at most 64 MiB and five minutes; anything larger or slower is dropped before it is checked). The installer additionally sets up the launcher and file-manager entries.
 
-On every start Omamich compares its backend with the committed checksum before running it. A backend that does not match, whether an older version or a file from somewhere else, is not run; the pinned build is downloaded in its place. (The one exception is a backend you built on this computer, with `install.sh --build` or `make install`: that is noted as your own build and runs as it is.)
+On every start Omamich compares its backend with the committed checksum before running it. A backend that does not match, whether an older version or a file from somewhere else, is not run; the pinned build is downloaded in its place. (The one exception is a backend you built on this computer, with `install.sh --build` or `make install`: that is noted as your own build and runs as it is.) The check has to succeed to count: if the checksums cannot be read or compared, nothing is run.
 
 The launcher entries and the icon go into `~/.local/share`. If files of your own already have those names, or you edited the ones Omamich put there, they are left as they are: Omamich updates and removes only files it wrote that have not changed since.
 
 ### First start
 
-Click the photos icon in the bar. Enter your Immich address (for example `http://192.168.1.10:2283` or `https://photos.example.com`) and an API key: in Immich, click your profile picture → **Account Settings** → **API Keys** → **New API Key**. If [Mimick](https://github.com/nicx17/mimick) is set up on the computer, **Use Mimick's** takes over its server and key in one click. The key is stored in your keyring.
+Click the photos icon in the bar. Enter your Immich address (for example `http://192.168.1.10:2283` or `https://photos.example.com`) and an API key: in Immich, click your profile picture → **Account Settings** → **API Keys** → **New API Key**. If [Mimick](https://github.com/nicx17/mimick) is set up on the computer, **Use Mimick's** takes over its server and key in one click. The key is stored in your keyring; on a computer without one, in a file only you can read under `~/.config/omamich`.
 
 To open Omamich from the keyboard, add a binding to `~/.config/hypr/bindings.lua`:
 
@@ -101,9 +101,9 @@ omarchy restart shell   # the shell caches QML; restart it after UI edits
 qs log -i "$(ls -t /run/user/$UID/quickshell/by-id/ | head -1)" -f | grep omamich
 ```
 
-A backend built in the checkout with `make install` is treated as your own: the plugin uses it and never downloads one over it. `./install.sh --build` from a checkout builds from source.
+A backend built in the checkout with `make install` is treated as your own: the plugin uses it and never downloads one over it. `./install.sh --build` from a checkout builds from source; plain `./install.sh` there rebuilds with the tools you already have and never installs any.
 
-Releases: `scripts/release.sh 0.2.0` bumps the version in `Cargo.toml` and `manifest.json`, tags and pushes the tag; the Release workflow tests, builds the x86_64 and ARM backends and publishes them, and the script then commits their checksums to `backend.sha256` and pushes `main`. A published release is never replaced. CI runs the unit, sync, library and UI-logic tests on every push.
+Releases: `scripts/release.sh 0.2.0` bumps the version in `Cargo.toml` and `manifest.json`, tags and pushes the tag; the Release workflow tests, builds the x86_64 and ARM backends and attaches them to a draft release; the script checks them, commits their checksums to `backend.sha256`, pushes `main` and only then publishes the release. A published release is never replaced. CI runs the unit, sync, library and UI-logic tests on every push.
 
 `OMAMICH_HOME=/tmp/x omamich serve` runs a backend with its own config, data and cache, and never touches the keyring. The end-to-end tests use this with `tests/mock_immich.py`, so they never touch a real library.
 

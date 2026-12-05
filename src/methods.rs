@@ -151,9 +151,11 @@ async fn settings_update(app: &App, params: &Value) -> Result<Value> {
         let mut settings = app.settings.write().unwrap();
         let before = settings.clone();
         settings.apply_patch(&patch)?;
+        // Saved before the lock is let go, so two changes that overlap reach
+        // the disk in the order they were made.
+        settings.save(&app.paths)?;
         (before, settings.clone())
     };
-    after.save(&app.paths)?;
     if before.server_url != after.server_url
         || before.external_url != after.external_url
         || before.server_enabled != after.server_enabled
@@ -183,6 +185,15 @@ async fn auth_clear_key(app: &App) -> Result<Value> {
     secrets::delete(&app.paths).await;
     *app.key_storage.write().unwrap() = "";
     app.immich.set_key(None).await;
+    // Signed out: the library's pictures kept here go too, the thumbnails
+    // and the originals exported for dragging.
+    let media = app.media.clone();
+    let exports = app.paths.cache_dir.join("export");
+    let _ = tokio::task::spawn_blocking(move || {
+        media.clear();
+        let _ = std::fs::remove_dir_all(exports);
+    })
+    .await;
     app.notifier.notify("server.changed", json!({}));
     Ok(json!(true))
 }
@@ -193,7 +204,7 @@ async fn auth_test(app: &App, params: &Value) -> Result<Value> {
     let settings = app.settings();
     let typed_key = secrets::clean_key(str_param(params, "key"));
     let key = if typed_key.is_empty() {
-        app.immich.base().await.map(|(_, k)| k).ok().or(secrets::load(&app.paths).await)
+        app.immich.base().await.map(|(_, k)| k).ok().or(secrets::load(&app.paths).await.map(|(key, _)| key))
     } else {
         Some(typed_key)
     };

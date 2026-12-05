@@ -9,7 +9,7 @@ const assert = require("assert")
 function load(rel) {
   const file = path.join(__dirname, "..", "ui", rel)
   const source = fs.readFileSync(file, "utf8").replace(/^\.pragma library\s*$/m, "")
-  const context = vm.createContext({ String, Number, Math, Date, JSON, Object, Array, isFinite, Infinity })
+  const context = vm.createContext({ String, Number, Math, Date, JSON, Object, Array, isFinite, Infinity, encodeURIComponent })
   vm.runInContext(source, context, { filename: file })
   return context
 }
@@ -167,6 +167,21 @@ test("an http:// address is called out only when it crosses the internet", () =>
   for (const away of ["http://tv.example.com", "HTTP://tv.example.com:2283/jellyfin", "http://203.0.113.7:2283",
     "http://172.32.0.1", "http://[2001:db8::1]:2283", "http://tv.example.com.", "tv.example.com:2283"])
     assert.strictEqual(Format.plainOverInternet(away), true, away)
+})
+
+test("a file's URL names that file and no other, whatever its name holds", () => {
+  assert.strictEqual(Format.fileUrl("/home/a/Photos/IMG 1.jpg"), "file:///home/a/Photos/IMG%201.jpg")
+  // A name from the server that would decode into a way out of the folder.
+  const trap = "/home/a/.cache/omamich/export/id/%2F..%2F..%2F.ssh%2Fid_ed25519"
+  const url = Format.fileUrl(trap)
+  assert.ok(!/%2F/i.test(url) && url.includes("%252F"), url)
+  assert.strictEqual(decodeURIComponent(url.slice("file://".length)), trap)
+  // A fragment or a query would cut the name short for whoever opens it.
+  for (const name of ["/p/evil.html#", "/p/a?b.jpg", "/p/100%.jpg", "/p/ü ñ.jpg"]) {
+    const made = Format.fileUrl(name)
+    assert.ok(!/[#?]/.test(made), made)
+    assert.strictEqual(decodeURIComponent(made.slice("file://".length)), name)
+  }
 })
 
 console.log(passed + " UI logic tests passed")

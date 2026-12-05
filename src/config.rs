@@ -218,7 +218,13 @@ impl Settings {
             Ok(bytes) => serde_json::from_slice::<Settings>(&bytes)
                 .map(Settings::normalized)
                 .unwrap_or_else(|err| {
-                    eprintln!("omamich: config unreadable, using defaults: {err}");
+                    // The next save writes over the file: what it held (the
+                    // watched folders, the addresses) is kept beside it first.
+                    let kept = paths::keep_unreadable(&paths.config_file());
+                    eprintln!(
+                        "omamich: config unreadable, using defaults: {err}{}",
+                        kept.map(|k| format!("; the file is kept as {}", k.display())).unwrap_or_default()
+                    );
                     Settings::default()
                 }),
             Err(_) => Settings::default(),

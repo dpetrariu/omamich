@@ -17,6 +17,24 @@ use tokio::sync::Semaphore;
 use crate::immich::{Immich, valid_id};
 
 const MAX_HEAD: usize = 16 * 1024;
+/// Connections served at once. The port is open to every account on this
+/// computer and the token is checked only once a request has arrived, so
+/// what a stranger can hold open is bounded here, before anything is read.
+const MAX_CONNECTIONS: usize = 64;
+/// The whole request head must arrive within this, however it is paced.
+const HEAD_WITHIN: Duration = Duration::from_secs(3);
+/// How long a client may take to accept a piece of a small answer, and of a
+/// stream. A paused player stops reading and comes back, so a stream waits
+/// long, but not for ever.
+const WRITE_WITHIN: Duration = Duration::from_secs(60);
+const STREAM_WRITE_WITHIN: Duration = Duration::from_secs(2 * 60 * 60);
+/// How long the server may go quiet in the middle of a stream.
+const UPSTREAM_IDLE: Duration = Duration::from_secs(60);
+/// The most a picture kept in the cache may weigh, and how long it may take.
+const CACHED_MAX: usize = 32 * 1024 * 1024;
+const CACHED_WITHIN: Duration = Duration::from_secs(60);
+/// How long a request waits for one of the fetch slots.
+const SLOT_WITHIN: Duration = Duration::from_secs(60);
 
 pub struct Media {
     pub port: u16,
@@ -49,15 +67,28 @@ impl Media {
             fetches: Semaphore::new(12),
         });
         let server = media.clone();
+        let slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
         tokio::spawn(async move {
             loop {
-                let Ok((stream, peer)) = listener.accept().await else { continue };
+                // A place first, then the connection: past the limit, new
+                // connections wait in the kernel's queue instead of each
+                // taking a task and a descriptor here.
+                let Ok(slot) = slots.clone().acquire_owned().await else { return };
+                let (stream, peer) = match listener.accept().await {
+                    Ok(accepted) => accepted,
+                    Err(_) => {
+                        // Out of descriptors, most likely: wait, do not spin.
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                        continue;
+                    }
+                };
                 if !peer.ip().is_loopback() {
                     continue;
                 }
                 let media = server.clone();
                 tokio::spawn(async move {
                     let _ = media.handle(stream).await;
+                    drop(slot);
                 });
             }
         });
@@ -71,8 +102,11 @@ impl Media {
     async fn handle(&self, mut stream: TcpStream) -> std::io::Result<()> {
         let mut head = Vec::with_capacity(1024);
         let mut buf = [0u8; 2048];
+        // One deadline for the whole head: a client that sends a byte now
+        // and then is not kept for as long as it likes.
+        let deadline = tokio::time::Instant::now() + HEAD_WITHIN;
         loop {
-            let n = tokio::time::timeout(Duration::from_secs(10), stream.read(&mut buf))
+            let n = tokio::time::timeout_at(deadline, stream.read(&mut buf))
                 .await
                 .map_err(|_| std::io::Error::other("timeout"))??;
             if n == 0 {
@@ -147,7 +181,9 @@ impl Media {
             touch(file);
             return respond_bytes(stream, &bytes, head_only).await;
         }
-        let permit = self.fetches.acquire().await;
+        let Ok(permit) = tokio::time::timeout(SLOT_WITHIN, self.fetches.acquire()).await else {
+            return respond_status(stream, 503, "Busy").await;
+        };
         // Another request may have filled the cache while this one waited.
         if let Ok(bytes) = tokio::fs::read(file).await {
             drop(permit);
@@ -161,7 +197,8 @@ impl Media {
                 return respond_status(stream, code, "Upstream").await;
             }
         };
-        let bytes = match response.bytes().await {
+        // Within a size and a time, with the slot held only that long.
+        let bytes = match crate::immich::read_body(response, CACHED_MAX, CACHED_WITHIN).await {
             Ok(bytes) => bytes,
             Err(_) => {
                 drop(permit);
@@ -169,14 +206,13 @@ impl Media {
             }
         };
         drop(permit);
-        if !bytes.is_empty() {
-            if let Some(parent) = file.parent() {
-                let _ = tokio::fs::create_dir_all(parent).await;
-            }
-            let tmp = file.with_extension("part");
-            if tokio::fs::write(&tmp, &bytes).await.is_ok() {
-                let _ = tokio::fs::rename(&tmp, file).await;
-            }
+        // Only a picture is kept: a sign-in page some proxy answered with
+        // is passed on once, not cached. Through a new file of its own name
+        // that then takes the place, so two requests for one picture never
+        // share a half-written file and nothing is written through a link.
+        if sniff(&bytes) != "application/octet-stream" {
+            let (file, kept) = (file.to_path_buf(), bytes.clone());
+            let _ = tokio::task::spawn_blocking(move || crate::paths::write_private(&file, &kept)).await;
         }
         respond_bytes(stream, &bytes, head_only).await
     }
@@ -203,14 +239,14 @@ impl Media {
             head.push_str("accept-ranges: bytes\r\n");
         }
         head.push_str("cache-control: no-store\r\nconnection: close\r\n\r\n");
-        stream.write_all(head.as_bytes()).await?;
+        send(stream, head.as_bytes(), WRITE_WITHIN).await?;
         if head_only {
             return stream.shutdown().await;
         }
         let mut body = response.bytes_stream();
-        while let Some(chunk) = body.next().await {
+        while let Ok(Some(chunk)) = tokio::time::timeout(UPSTREAM_IDLE, body.next()).await {
             match chunk {
-                Ok(chunk) => stream.write_all(&chunk).await?,
+                Ok(chunk) => send(stream, &chunk, STREAM_WRITE_WITHIN).await?,
                 Err(_) => break,
             }
         }
@@ -336,9 +372,10 @@ fn sniff(bytes: &[u8]) -> &'static str {
         "image/webp"
     } else if bytes.starts_with(b"\x89PNG") {
         "image/png"
-    } else if bytes.starts_with(b"<svg") || bytes.starts_with(b"<?xml") {
-        "image/svg+xml"
     } else {
+        // Immich's thumbnails, previews and faces are JPEG or WebP. Nothing
+        // else from the server is handed to the window as a picture: no SVG
+        // or other markup for it to parse.
         "application/octet-stream"
     }
 }
@@ -349,16 +386,22 @@ async fn respond_bytes(stream: &mut TcpStream, bytes: &[u8], head_only: bool) ->
         sniff(bytes),
         bytes.len()
     );
-    stream.write_all(head.as_bytes()).await?;
+    send(stream, head.as_bytes(), WRITE_WITHIN).await?;
     if !head_only {
-        stream.write_all(bytes).await?;
+        send(stream, bytes, WRITE_WITHIN).await?;
     }
     stream.shutdown().await
 }
 
+/// Write to the client, giving up if it does not take the bytes in time: a
+/// client that stops reading does not keep its connection, or the server's.
+async fn send(stream: &mut TcpStream, bytes: &[u8], within: Duration) -> std::io::Result<()> {
+    tokio::time::timeout(within, stream.write_all(bytes)).await.map_err(|_| std::io::Error::other("the client stopped reading"))?
+}
+
 async fn respond_status(stream: &mut TcpStream, code: u16, reason: &str) -> std::io::Result<()> {
     let head = format!("HTTP/1.1 {code} {reason}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
-    stream.write_all(head.as_bytes()).await?;
+    send(stream, head.as_bytes(), WRITE_WITHIN).await?;
     stream.shutdown().await
 }
 

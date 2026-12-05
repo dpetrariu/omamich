@@ -222,7 +222,26 @@ pub fn safe_file_name(name: &str) -> String {
         .map(|c| if c.is_control() || c == '/' || c == '\\' { '_' } else { c })
         .collect();
     let cleaned = cleaned.trim().trim_start_matches('.').to_string();
-    if cleaned.is_empty() { "photo".to_string() } else { cleaned.chars().take(200).collect() }
+    if cleaned.is_empty() {
+        return "photo".to_string();
+    }
+    // A file name holds 255 bytes, and a download adds a suffix of its own
+    // while it is written: 180 bytes at most, cut between characters, with
+    // the extension kept.
+    const MAX: usize = 180;
+    if cleaned.len() <= MAX {
+        return cleaned;
+    }
+    let ext = cleaned.rsplit_once('.').map(|(_, e)| e).filter(|e| !e.is_empty() && e.len() <= 10 && e.is_ascii());
+    let room = MAX - ext.map_or(0, |e| e.len() + 1);
+    let mut end = room;
+    while !cleaned.is_char_boundary(end) {
+        end -= 1;
+    }
+    match ext {
+        Some(ext) => format!("{}.{ext}", &cleaned[..end]),
+        None => cleaned[..end].to_string(),
+    }
 }
 
 /// A folder Omamich has to make, open only to the user: it fills with
@@ -264,6 +283,127 @@ pub fn unique_path(dir: &Path, name: &str) -> PathBuf {
     dir.join(format!("{stem}-{}", crate::config::new_id()))
 }
 
+/// Free space for an ordinary user on the filesystem holding `path` (or its
+/// nearest existing parent).
+pub fn free_space(path: &Path) -> Option<u64> {
+    let mut probe = path.to_path_buf();
+    while !probe.exists() {
+        probe = probe.parent()?.to_path_buf();
+    }
+    let c = std::ffi::CString::new(probe.as_os_str().as_encoded_bytes()).ok()?;
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(c.as_ptr(), &mut stat) } != 0 {
+        return None;
+    }
+    if stat.f_blocks == 0 {
+        // A filesystem that does not say (some FUSE mounts): unknown, not full.
+        return None;
+    }
+    Some(stat.f_bavail as u64 * stat.f_frsize as u64)
+}
+
+/// Remove partial downloads a stopped backend left in `dir`: regular files
+/// with the name `remote::download` gives its temporary file, untouched for
+/// an hour. One still being written is younger than that.
+pub fn clear_stale_parts(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let Some(stem) = name.strip_suffix(".omamich-part") else { continue };
+        let nonce = stem.rsplit('.').next().unwrap_or("");
+        if !name.starts_with('.') || nonce.len() != 16 || !nonce.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(entry.path()) else { continue };
+        let old = meta.modified().ok().and_then(|m| m.elapsed().ok()).is_some_and(|age| age.as_secs() > 3600);
+        if meta.is_file() && old {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// A rename that never replaces what is at `to`, and nothing else.
+fn rename_only_noreplace(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let c = |p: &Path| std::ffi::CString::new(p.as_os_str().as_bytes()).map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput));
+    let (src, dst) = (c(from)?, c(to)?);
+    if unsafe { libc::renameat2(libc::AT_FDCWD, src.as_ptr(), libc::AT_FDCWD, dst.as_ptr(), libc::RENAME_NOREPLACE) } == 0 {
+        return Ok(());
+    }
+    Err(std::io::Error::last_os_error())
+}
+
+/// The file's bytes into a new file at `to`, made only if nothing is there
+/// (a link included), then the original goes. A copy that fails takes back
+/// only the file it made itself.
+fn move_by_copy(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+    let mut source = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(from)?;
+    let mut target = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(to)?;
+    let made = target.metadata().map(|m| (m.dev(), m.ino()));
+    // The copy keeps the file's permissions (it is made private first, and
+    // opened up only once it is whole), and is the only one left at the end:
+    // if the original cannot be removed, the copy goes instead.
+    let copied = std::io::copy(&mut source, &mut target)
+        .and_then(|_| source.metadata())
+        .and_then(|m| target.set_permissions(std::fs::Permissions::from_mode(m.mode() & 0o777)))
+        .and_then(|_| target.sync_all())
+        .and_then(|_| std::fs::remove_file(from));
+    if let Err(err) = copied {
+        let still_ours = matches!((&made, std::fs::symlink_metadata(to)), (Ok(id), Ok(now)) if (now.dev(), now.ino()) == *id);
+        if still_ours {
+            let _ = std::fs::remove_file(to);
+        }
+        return Err(err);
+    }
+    Ok(())
+}
+
+/// Move `from` to `to` without ever replacing what is at `to`: one step
+/// where the filesystem has it, a hard link (refused when the name is
+/// taken) where it does not, and a copy into a file made exclusively where
+/// there are no links either or the two are on different drives.
+pub fn move_noreplace(from: &Path, to: &Path) -> std::io::Result<()> {
+    match rename_only_noreplace(from, to) {
+        Ok(()) => Ok(()),
+        Err(err) if matches!(err.raw_os_error(), Some(libc::EINVAL) | Some(libc::ENOSYS)) => match std::fs::hard_link(from, to) {
+            Ok(()) => {
+                let _ = std::fs::remove_file(from);
+                Ok(())
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Err(err),
+            Err(_) => move_by_copy(from, to),
+        },
+        Err(err) if err.raw_os_error() == Some(libc::EXDEV) => move_by_copy(from, to),
+        Err(err) => Err(err),
+    }
+}
+
+/// Give a finished file its name in `dir`: `name`, or `name (1)`, … — the
+/// first that is free at the moment the file takes it. Looking for a free
+/// name and taking it are one step here, so a file that appears under a
+/// name meanwhile (somebody's, or another download's) is never replaced;
+/// the next name is tried instead. Returns the name the file got.
+pub fn publish_unique(from: &Path, dir: &Path, name: &str) -> std::io::Result<PathBuf> {
+    let path = Path::new(name);
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("photo");
+    let ext = path.extension().and_then(|s| s.to_str());
+    for n in 0..10_000 {
+        let candidate = dir.join(match (n, ext) {
+            (0, _) => name.to_string(),
+            (n, Some(ext)) => format!("{stem} ({n}).{ext}"),
+            (n, None) => format!("{stem} ({n})"),
+        });
+        match move_noreplace(from, &candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(std::io::Error::other("too many files of that name"))
+}
+
 /// Move a file to the desktop trash rather than deleting it, so a mirrored
 /// deletion can always be undone from the file manager.
 pub fn move_to_trash(path: &Path) -> std::io::Result<PathBuf> {
@@ -272,6 +412,10 @@ pub fn move_to_trash(path: &Path) -> std::io::Result<PathBuf> {
         .filter(|p| p.is_absolute())
         .unwrap_or_else(|| crate::paths::home().join(".local/share"))
         .join("Trash");
+    trash_into(&base, path)
+}
+
+fn trash_into(base: &Path, path: &Path) -> std::io::Result<PathBuf> {
     let files = base.join("files");
     let info = base.join("info");
     // The trash is the user's alone (the spec asks for 0700): the names in it,
@@ -282,34 +426,62 @@ pub fn move_to_trash(path: &Path) -> std::io::Result<PathBuf> {
         std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&info)?;
     }
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("photo").to_string();
-    let target = unique_path(&files, &name);
-    let target_name = target.file_name().and_then(|n| n.to_str()).unwrap_or(&name).to_string();
     let absolute = std::fs::canonicalize(path)?;
     const PATH_SET: &percent_encoding::AsciiSet =
         &percent_encoding::NON_ALPHANUMERIC.remove(b'/').remove(b'-').remove(b'_').remove(b'.').remove(b'~');
     let encoded = percent_encoding::utf8_percent_encode(&absolute.to_string_lossy(), PATH_SET).to_string();
     let stamp = chrono::Local::now().format("%Y-%m-%dT%H:%M:%S");
-    {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(info.join(format!("{target_name}.trashinfo")))?;
-        f.write_all(format!("[Trash Info]\nPath={encoded}\nDeletionDate={stamp}\n").as_bytes())?;
+    let stem = Path::new(&name).file_stem().and_then(|s| s.to_str()).unwrap_or("photo").to_string();
+    let ext = Path::new(&name).extension().and_then(|s| s.to_str()).map(str::to_string);
+    // A name in the trash is taken by making its .trashinfo, which succeeds
+    // only if there is none, and then moving the file in without replacing.
+    // A name somebody else holds at either step (an info file left behind
+    // included) is passed over for the next; an info file made here is taken
+    // back whenever the move does not happen.
+    for n in 0..10_000 {
+        let target_name = match (n, &ext) {
+            (0, _) => name.clone(),
+            (n, Some(ext)) => format!("{stem} ({n}).{ext}"),
+            (n, None) => format!("{stem} ({n})"),
+        };
+        let target = files.join(&target_name);
+        let info_file = info.join(format!("{target_name}.trashinfo"));
+        if !matches!(target.try_exists(), Ok(false)) {
+            continue;
+        }
+        {
+            use std::io::Write;
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut f = match std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&info_file) {
+                Ok(f) => f,
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(err),
+            };
+            if let Err(err) = f.write_all(format!("[Trash Info]\nPath={encoded}\nDeletionDate={stamp}\n").as_bytes()) {
+                let _ = std::fs::remove_file(&info_file);
+                return Err(err);
+            }
+        }
+        match move_noreplace(path, &target) {
+            Ok(()) => return Ok(target),
+            Err(err) => {
+                let _ = std::fs::remove_file(&info_file);
+                if err.kind() != std::io::ErrorKind::AlreadyExists {
+                    return Err(err);
+                }
+            }
+        }
     }
-    if std::fs::rename(path, &target).is_err() {
-        std::fs::copy(path, &target)?;
-        std::fs::remove_file(path)?;
-    }
-    Ok(target)
+    Err(std::io::Error::other("the trash holds too many files of that name"))
 }
 
 /// NetworkManager's view of the active connection.
 pub fn is_metered() -> bool {
-    let Ok(output) = std::process::Command::new("nmcli")
-        .args(["-t", "-f", "GENERAL.METERED", "dev", "show"])
+    // Never waited on for long: a NetworkManager that hangs must not stop
+    // the loop that asks.
+    let Ok(output) = std::process::Command::new("timeout")
+        .args(["5", "nmcli", "-t", "-f", "GENERAL.METERED", "dev", "show"])
+        .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .output()
     else {
@@ -500,6 +672,10 @@ mod tests {
         assert_eq!(safe_file_name("../../etc/passwd"), "passwd");
         assert_eq!(safe_file_name(".hidden.jpg"), "hidden.jpg");
         assert_eq!(safe_file_name(""), "photo");
+        // Long names fit in a file name, cut between characters, extension kept.
+        let long = safe_file_name(&format!("{}.jpeg", "é".repeat(300)));
+        assert!(long.len() <= 180 && long.ends_with(".jpeg") && long.starts_with('é'), "{long}");
+        assert!(safe_file_name(&"x".repeat(500)).len() <= 180);
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("a.jpg"), b"").unwrap();
         assert_eq!(unique_path(dir.path(), "a.jpg"), dir.path().join("a (1).jpg"));
@@ -513,5 +689,67 @@ mod tests {
         assert!(sidecar_for(&photo).is_none());
         std::fs::write(dir.path().join("a.xmp"), b"").unwrap();
         assert_eq!(sidecar_for(&photo).unwrap(), dir.path().join("a.xmp"));
+    }
+
+    #[test]
+    fn a_finished_download_takes_a_free_name_and_never_replaces() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path();
+        std::fs::write(folder.join("a.jpg"), b"someone's").unwrap();
+        // A link under the next name is somebody's too.
+        std::fs::write(folder.join("elsewhere"), b"untouched").unwrap();
+        std::os::unix::fs::symlink(folder.join("elsewhere"), folder.join("a (1).jpg")).unwrap();
+        std::fs::write(folder.join(".tmp1"), b"first").unwrap();
+        std::fs::write(folder.join(".tmp2"), b"second").unwrap();
+        // Two downloads that both looked and found "a.jpg" taken end up apart.
+        let one = publish_unique(&folder.join(".tmp1"), folder, "a.jpg").unwrap();
+        let two = publish_unique(&folder.join(".tmp2"), folder, "a.jpg").unwrap();
+        assert_eq!(one, folder.join("a (2).jpg"));
+        assert_eq!(two, folder.join("a (3).jpg"));
+        assert_eq!(std::fs::read(folder.join("a.jpg")).unwrap(), b"someone's");
+        assert_eq!(std::fs::read(folder.join("elsewhere")).unwrap(), b"untouched");
+        assert_eq!(std::fs::read(&one).unwrap(), b"first");
+        assert_eq!(std::fs::read(&two).unwrap(), b"second");
+        assert!(!folder.join(".tmp1").exists() && !folder.join(".tmp2").exists());
+        // The copy used across drives refuses a taken name the same way.
+        std::fs::write(folder.join(".tmp3"), b"third").unwrap();
+        let err = move_by_copy(&folder.join(".tmp3"), &folder.join("a.jpg")).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(folder.join("a.jpg")).unwrap(), b"someone's");
+        move_by_copy(&folder.join(".tmp3"), &folder.join("b.jpg")).unwrap();
+        assert_eq!(std::fs::read(folder.join("b.jpg")).unwrap(), b"third");
+        assert!(!folder.join(".tmp3").exists());
+    }
+
+    #[test]
+    fn the_trash_never_replaces_and_gets_past_a_name_left_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let trash = dir.path().join("Trash");
+        std::fs::create_dir_all(trash.join("files")).unwrap();
+        std::fs::create_dir_all(trash.join("info")).unwrap();
+        std::fs::write(trash.join("files/p.jpg"), b"earlier").unwrap();
+        // An info file with no file: it used to block that name for ever.
+        std::fs::write(trash.join("info/p (1).jpg.trashinfo"), b"left behind").unwrap();
+        let photo = dir.path().join("p.jpg");
+        std::fs::write(&photo, b"photo").unwrap();
+        let moved = trash_into(&trash, &photo).unwrap();
+        assert_eq!(moved, trash.join("files/p (2).jpg"));
+        assert_eq!(std::fs::read(&moved).unwrap(), b"photo");
+        assert!(!photo.exists());
+        assert_eq!(std::fs::read(trash.join("files/p.jpg")).unwrap(), b"earlier");
+        assert_eq!(std::fs::read(trash.join("info/p (1).jpg.trashinfo")).unwrap(), b"left behind");
+        let info = std::fs::read_to_string(trash.join("info/p (2).jpg.trashinfo")).unwrap();
+        assert!(info.contains("Path=") && info.contains("p.jpg"));
+        // A move that fails after its info file was made takes the info back.
+        let late = dir.path().join("late.jpg");
+        std::fs::write(&late, b"x").unwrap();
+        if unsafe { libc::geteuid() } != 0 {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(trash.join("files"), std::fs::Permissions::from_mode(0o555)).unwrap();
+            assert!(trash_into(&trash, &late).is_err());
+            std::fs::set_permissions(trash.join("files"), std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(!trash.join("info/late.jpg.trashinfo").exists());
+            assert!(late.exists());
+        }
     }
 }

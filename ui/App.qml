@@ -76,8 +76,8 @@ Item {
     return "ok"
   }
 
-  // `omarchy-shell shell call dpetrariu.omamich screenshot /path.png` saves what the
-  // window shows, for bug reports and the UI tests.
+  // Saves what the window shows; for the off-screen UI tests, which reach
+  // it through the test shell. Panel.qml does not pass it on.
   function screenshot(path) {
     var target = String(path || "")
     if (target.indexOf("/") !== 0 || !/\.png$/.test(target)) return "refused"
@@ -823,7 +823,10 @@ Item {
       toast.show(r.paths.length === 1 ? "Saved " + first.split("/").pop() + " to " + r.directory
         : "Saved " + Format.count(r.paths.length, "file") + " to " + r.directory, {
         actionText: "Show",
-        action: function() { Quickshell.execDetached(["xdg-open", r.paths.length === 1 ? first : r.directory]) }
+        // The folder, never the file: its name and content are the server's
+        // (or whoever shared the album), and opening it runs whatever
+        // program its type is tied to.
+        action: function() { Quickshell.execDetached(["xdg-open", r.directory]) }
       })
     })
   }
@@ -836,7 +839,7 @@ Item {
     var local = []
     var remote = []
     for (var i = 0; i < assets.length; i++) {
-      if (assets[i].localPath) local.push("file://" + assets[i].localPath)
+      if (assets[i].localPath) local.push(Format.fileUrl(assets[i].localPath))
       else if (assets[i].id && String(assets[i].id).indexOf("local:") !== 0) remote.push(assets[i].id)
     }
     var generation = ++dragGeneration
@@ -857,7 +860,7 @@ Item {
     })
     service.call("export.prepare", { ids: remote }, function(r, e) {
       if (e) return root.failed(e)
-      begin(local.concat(r.paths.map(function(p) { return "file://" + p })))
+      begin(local.concat(r.paths.map(function(p) { return Format.fileUrl(p) })))
     })
   }
 
@@ -953,7 +956,7 @@ Item {
         root.menuHandler = function(id) {
           if (id === "view") root.openViewer(asset)
           else if (id === "upload") root.uploadLocal(unsynced)
-          else if (id === "folder") Qt.openUrlExternally("file://" + asset.localPath.slice(0, asset.localPath.lastIndexOf("/")))
+          else if (id === "folder") Qt.openUrlExternally(Format.fileUrl(asset.localPath.slice(0, asset.localPath.lastIndexOf("/"))))
         }
         menu.activated.connect(root.menuHandler)
         menu.trigger = null

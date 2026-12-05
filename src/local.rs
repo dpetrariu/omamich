@@ -177,11 +177,12 @@ pub async fn export_prepare(app: &App, params: &Value) -> Result<Value> {
     for id in ids {
         require_id(&id)?;
         let dir = base.join(&id);
-        if let Some(existing) = std::fs::read_dir(&dir)
-            .ok()
-            .and_then(|mut entries| entries.find_map(|e| e.ok().map(|e| e.path())))
-            .filter(|p| p.is_file() && !p.file_name().and_then(|n| n.to_str()).unwrap_or("").starts_with('.'))
-        {
+        files::clear_stale_parts(&dir);
+        if let Some(existing) = std::fs::read_dir(&dir).ok().and_then(|entries| {
+            entries
+                .filter_map(|e| e.ok().map(|e| e.path()))
+                .find(|p| p.is_file() && !p.file_name().and_then(|n| n.to_str()).unwrap_or("").starts_with('.'))
+        }) {
             out.push(existing.to_string_lossy().into_owned());
             continue;
         }
@@ -189,8 +190,8 @@ pub async fn export_prepare(app: &App, params: &Value) -> Result<Value> {
         let name = files::safe_file_name(asset.get("originalFileName").and_then(|v| v.as_str()).unwrap_or("photo"));
         tokio::fs::create_dir_all(&dir).await?;
         let target = dir.join(name);
-        remote::download(&app.immich, &id, &target, None).await?;
-        out.push(target.to_string_lossy().into_owned());
+        let saved = remote::download(&app.immich, &id, &target, None).await?;
+        out.push(saved.to_string_lossy().into_owned());
     }
     Ok(json!({ "paths": out }))
 }
@@ -211,6 +212,67 @@ pub fn prune_exports(cache_dir: &Path) {
         if old {
             let _ = std::fs::remove_dir_all(entry.path());
         }
+    }
+    // And never past a size, whatever its age: oldest copies go first.
+    let size = |dir: &Path| -> u64 {
+        walkdir::WalkDir::new(dir).into_iter().filter_map(|e| e.ok()).filter(|e| e.file_type().is_file()).filter_map(|e| e.metadata().ok()).map(|m| m.len()).sum()
+    };
+    let Ok(entries) = std::fs::read_dir(&base) else { return };
+    let mut kept: Vec<(std::time::SystemTime, u64, std::path::PathBuf)> = entries
+        .flatten()
+        .map(|e| (e.metadata().ok().and_then(|m| m.modified().ok()).unwrap_or(std::time::UNIX_EPOCH), size(&e.path()), e.path()))
+        .collect();
+    kept.sort_by_key(|k| k.0);
+    let mut total: u64 = kept.iter().map(|k| k.1).sum();
+    for (modified, bytes, path) in kept {
+        if total <= EXPORT_CAP {
+            break;
+        }
+        // One made in the last hour may still be downloading, or waiting to
+        // be dropped somewhere: it stays, whatever the total.
+        if modified.elapsed().map(|age| age.as_secs() < 3600).unwrap_or(true) {
+            continue;
+        }
+        if std::fs::remove_dir_all(&path).is_ok() {
+            total = total.saturating_sub(bytes);
+        }
+    }
+}
+
+/// The most the export cache may hold.
+const EXPORT_CAP: u64 = 2 * 1024 * 1024 * 1024;
+
+/// Text for a diagnostics bundle with anything that looks like an address
+/// taken out: error messages can quote the server.
+fn scrub(value: &mut Value) {
+    match value {
+        Value::String(text) if text.contains("://") => {
+            *text = text.split(' ').map(|word| if word.contains("://") { "<address>" } else { word }).collect::<Vec<_>>().join(" ");
+        }
+        Value::Array(items) => items.iter_mut().for_each(scrub),
+        Value::Object(map) => map.values_mut().for_each(scrub),
+        _ => {}
+    }
+}
+
+/// Folder paths out of every text: the watched folders by number, and the
+/// home folder (it names the account) as `~`. Error texts carry them.
+fn scrub_paths(value: &mut Value, folders: &[String]) {
+    match value {
+        Value::String(text) => {
+            let mut ordered: Vec<(usize, &String)> = folders.iter().enumerate().filter(|(_, f)| !f.is_empty()).collect();
+            ordered.sort_by_key(|(_, f)| std::cmp::Reverse(f.len()));
+            for (at, folder) in ordered {
+                *text = text.replace(folder.as_str(), &format!("<folder {}>", at + 1));
+            }
+            let home = crate::paths::home().to_string_lossy().into_owned();
+            if home.len() > 1 {
+                *text = text.replace(&home, "~");
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(|v| scrub_paths(v, folders)),
+        Value::Object(map) => map.values_mut().for_each(|v| scrub_paths(v, folders)),
+        _ => {}
     }
 }
 
@@ -239,11 +301,17 @@ pub async fn diagnostics(app: &App, params: &Value) -> Result<Value> {
     }
     config["ui"] = json!({});
     let mut status = app.sync.status();
+    let folder_paths: Vec<String> = settings.sync.folders.iter().map(|f| f.path.clone()).collect();
     if let Some(events) = status.get_mut("events").and_then(|v| v.as_array_mut()) {
         for event in events {
+            // An event about a folder itself is named after the folder.
+            if let Some(at) = folder_paths.iter().position(|f| event["path"] == json!(f)) {
+                event["name"] = json!(format!("<folder {}>", at + 1));
+            }
             event["path"] = json!("");
         }
     }
+    scrub_paths(&mut status, &folder_paths);
     let failed: Vec<Value> = app
         .sync
         .failed_files()
@@ -253,6 +321,11 @@ pub async fn diagnostics(app: &App, params: &Value) -> Result<Value> {
         .into_iter()
         .map(|f| json!({ "name": f["name"], "error": f["error"], "attempts": f["attempts"] }))
         .collect();
+    let mut failed = Value::Array(failed);
+    scrub(&mut status);
+    scrub(&mut failed);
+    scrub_paths(&mut failed, &folder_paths);
+    let failed_count = failed.as_array().map_or(0, |a| a.len());
     let route = app.immich.route().await.map(|r| r.route).unwrap_or("none");
     let version = app.immich.get("/api/server/version").await.map(|v| crate::immich::version_text(&v)).unwrap_or_default();
     let summary = format!(
@@ -264,17 +337,36 @@ pub async fn diagnostics(app: &App, params: &Value) -> Result<Value> {
         *app.key_storage.read().unwrap(),
         settings.sync.folders.len(),
         settings.sync.enabled,
-        failed.len(),
+        failed_count,
         chrono::Local::now().format("%Y-%m-%d %H:%M:%S"),
     );
     let base = match str_param(params, "directory") {
         "" => crate::library::downloads_dir(),
         d => crate::paths::expand_home(d),
     };
-    let dir = files::unique_path(&base, &format!("omamich-diagnostics-{}", chrono::Local::now().format("%Y%m%d-%H%M%S")));
     std::fs::create_dir_all(&base)?;
-    files::make_private_dir(&dir)?;
-    let write = |name: &str, text: String| std::fs::write(dir.join(name), text);
+    // A folder made here and now, private, under a name nothing has: one
+    // that is taken (a link included) is passed over, never written into.
+    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
+    let mut made = None;
+    for n in 0..100 {
+        use std::os::unix::fs::DirBuilderExt;
+        let candidate = base.join(if n == 0 { format!("omamich-diagnostics-{stamp}") } else { format!("omamich-diagnostics-{stamp} ({n})") });
+        match std::fs::DirBuilder::new().mode(0o700).create(&candidate) {
+            Ok(()) => {
+                made = Some(candidate);
+                break;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err.into()),
+        }
+    }
+    let dir = made.ok_or_else(|| Error::internal("Could not make a folder for the diagnostics"))?;
+    let write = |name: &str, text: String| -> std::io::Result<()> {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(dir.join(name))?.write_all(text.as_bytes())
+    };
     write("summary.txt", summary)?;
     write("config.redacted.json", serde_json::to_string_pretty(&config)?)?;
     write("status.redacted.json", serde_json::to_string_pretty(&status)?)?;

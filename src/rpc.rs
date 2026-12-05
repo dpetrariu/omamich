@@ -49,17 +49,38 @@ pub async fn serve(app: Arc<App>, mut out: mpsc::UnboundedReceiver<String>) {
     });
 
     let mut reader = BufReader::new(tokio::io::stdin());
-    let mut line = String::new();
+    let mut line: Vec<u8> = Vec::new();
     loop {
         line.clear();
-        match reader.read_line(&mut line).await {
+        // Never more than a frame and a byte into memory: the rest of an
+        // oversized line is read and dropped piece by piece.
+        let mut limited = tokio::io::AsyncReadExt::take(&mut reader, MAX_FRAME as u64 + 1);
+        match limited.read_until(b'\n', &mut line).await {
             Ok(0) | Err(_) => break,
             Ok(_) => {}
+        }
+        if line.len() > MAX_FRAME && !line.ends_with(b"\n") {
+            let mut rest = Vec::new();
+            loop {
+                rest.clear();
+                let mut more = tokio::io::AsyncReadExt::take(&mut reader, 64 * 1024);
+                match more.read_until(b'\n', &mut rest).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) if rest.ends_with(b"\n") => break,
+                    Ok(_) => {}
+                }
+            }
+            continue;
         }
         if line.len() > MAX_FRAME {
             continue;
         }
-        let trimmed = line.trim();
+        // Bytes that are not text are one bad frame, not the end of the conversation.
+        let Ok(text) = std::str::from_utf8(&line) else {
+            app.notifier.respond(Value::Null, Err(Error::new(-32700, "Parse error")));
+            continue;
+        };
+        let trimmed = text.trim();
         if trimmed.is_empty() {
             continue;
         }

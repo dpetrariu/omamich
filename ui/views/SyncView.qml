@@ -192,7 +192,7 @@ Item {
                 if (!root) return
                 if (e) return root.toast(e.message, "error")
                 root.toast("Saved diagnostics to " + r.directory + ". Nothing private is in them; read them before sharing.", "info")
-                Qt.openUrlExternally("file://" + r.directory)
+                Qt.openUrlExternally(Format.fileUrl(r.directory))
               })
             }
             TextButton {
@@ -347,7 +347,7 @@ Item {
             anchors.right: parent.right
             anchors.rightMargin: root.theme.space(8)
             anchors.verticalCenter: parent.verticalCenter
-            IconButton { theme: root.theme; icon: "open"; tooltip: "Open the folder"; onClicked: Qt.openUrlExternally("file://" + modelData.path) }
+            IconButton { theme: root.theme; icon: "open"; tooltip: "Open the folder"; onClicked: Qt.openUrlExternally(Format.fileUrl(modelData.path)) }
             IconButton { theme: root.theme; icon: "edit"; tooltip: "Edit rules..."; onClicked: { editor.load(modelData); editor.visible = true } }
             IconButton {
               theme: root.theme

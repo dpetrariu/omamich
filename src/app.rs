@@ -24,8 +24,10 @@ impl App {
         paths.ensure()?;
         let settings = Settings::load(&paths);
         let immich = Arc::new(Immich::new());
-        let key = crate::secrets::load(&paths).await;
-        let key_storage = if key.is_some() { "keyring" } else { "" };
+        let (key, key_storage) = match crate::secrets::load(&paths).await {
+            Some((key, storage)) => (Some(key), storage),
+            None => (None, ""),
+        };
         immich
             .configure(
                 settings.server_enabled.then(|| settings.server_url.clone()),

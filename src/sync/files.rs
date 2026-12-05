@@ -167,7 +167,11 @@ pub fn is_regular(path: &Path) -> bool {
 /// SHA-1, the hash Immich uses to recognise a file it already has. `root`
 /// is the watched folder the file belongs to, if any (see `open_source`).
 pub fn sha1_hex(root: Option<&Path>, path: &Path) -> std::io::Result<String> {
-    let mut file = open_source(root, path)?;
+    sha1_of(&mut open_source(root, path)?)
+}
+
+/// SHA-1 of an open file, from where it stands to its end.
+pub fn sha1_of(file: &mut std::fs::File) -> std::io::Result<String> {
     let mut hasher = Sha1::new();
     let mut buf = vec![0u8; 1 << 20];
     loop {
@@ -336,10 +340,15 @@ fn rename_only_noreplace(from: &Path, to: &Path) -> std::io::Result<()> {
 
 /// The file's bytes into a new file at `to`, made only if nothing is there
 /// (a link included), then the original goes. A copy that fails takes back
-/// only the file it made itself.
-fn move_by_copy(from: &Path, to: &Path) -> std::io::Result<()> {
+/// only the file it made itself. With `want`, only that very file is copied;
+/// and the name is unlinked only while it still leads to the file copied.
+fn move_by_copy(from: &Path, to: &Path, want: Option<&Seen>) -> std::io::Result<()> {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
     let mut source = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(from)?;
+    let copying = Seen::of(&source.metadata()?);
+    if want.is_some_and(|w| *w != copying) {
+        return Err(changed());
+    }
     let mut target = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(to)?;
     let made = target.metadata().map(|m| (m.dev(), m.ino()));
     // The copy keeps the file's permissions (it is made private first, and
@@ -349,7 +358,11 @@ fn move_by_copy(from: &Path, to: &Path) -> std::io::Result<()> {
         .and_then(|_| source.metadata())
         .and_then(|m| target.set_permissions(std::fs::Permissions::from_mode(m.mode() & 0o777)))
         .and_then(|_| target.sync_all())
-        .and_then(|_| std::fs::remove_file(from));
+        .and_then(|_| match std::fs::symlink_metadata(from) {
+            Ok(now) if Seen::of(&now).same_file(&copying) => std::fs::remove_file(from),
+            Ok(_) => Err(changed()),
+            Err(err) => Err(err),
+        });
     if let Err(err) = copied {
         let still_ours = matches!((&made, std::fs::symlink_metadata(to)), (Ok(id), Ok(now)) if (now.dev(), now.ino()) == *id);
         if still_ours {
@@ -373,9 +386,68 @@ pub fn move_noreplace(from: &Path, to: &Path) -> std::io::Result<()> {
                 Ok(())
             }
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Err(err),
-            Err(_) => move_by_copy(from, to),
+            Err(_) => move_by_copy(from, to, None),
         },
-        Err(err) if err.raw_os_error() == Some(libc::EXDEV) => move_by_copy(from, to),
+        Err(err) if err.raw_os_error() == Some(libc::EXDEV) => move_by_copy(from, to, None),
+        Err(err) => Err(err),
+    }
+}
+
+/// A file as it was when it was looked at: which file, how long, changed when.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Seen {
+    device: u64,
+    inode: u64,
+    pub len: u64,
+    pub mtime: i64,
+}
+
+impl Seen {
+    pub fn of(meta: &std::fs::Metadata) -> Seen {
+        use std::os::unix::fs::MetadataExt;
+        Seen { device: meta.dev(), inode: meta.ino(), len: meta.len(), mtime: mtime_secs(meta) }
+    }
+
+    fn same_file(&self, other: &Seen) -> bool {
+        (self.device, self.inode) == (other.device, other.inode)
+    }
+}
+
+fn changed() -> std::io::Error {
+    std::io::Error::other("the file changed while it was being moved, so it was left")
+}
+
+/// `move_noreplace`, for the one file `want` describes. What the name leads
+/// to by the time of the move may be another file, or the same one written
+/// to since: the move is checked by what arrived, and a file that is not the
+/// one meant goes back where it was.
+fn move_seen_noreplace(from: &Path, to: &Path, want: &Seen) -> std::io::Result<()> {
+    let arrived = |at: &Path| std::fs::symlink_metadata(at).is_ok_and(|m| m.is_file() && Seen::of(&m) == *want);
+    match rename_only_noreplace(from, to) {
+        Ok(()) => {
+            if arrived(to) {
+                return Ok(());
+            }
+            // Back under its name, unless something took the name meanwhile:
+            // then it stays where it is, which is at least not lost.
+            match rename_only_noreplace(to, from) {
+                Ok(()) => Err(changed()),
+                Err(_) => Err(std::io::Error::other(format!("the file changed while it was being moved; it is now at {}", to.display()))),
+            }
+        }
+        Err(err) if matches!(err.raw_os_error(), Some(libc::EINVAL) | Some(libc::ENOSYS)) => match std::fs::hard_link(from, to) {
+            Ok(()) if arrived(to) => {
+                let _ = std::fs::remove_file(from);
+                Ok(())
+            }
+            Ok(()) => {
+                let _ = std::fs::remove_file(to);
+                Err(changed())
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Err(err),
+            Err(_) => move_by_copy(from, to, Some(want)),
+        },
+        Err(err) if err.raw_os_error() == Some(libc::EXDEV) => move_by_copy(from, to, Some(want)),
         Err(err) => Err(err),
     }
 }
@@ -405,17 +477,18 @@ pub fn publish_unique(from: &Path, dir: &Path, name: &str) -> std::io::Result<Pa
 }
 
 /// Move a file to the desktop trash rather than deleting it, so a mirrored
-/// deletion can always be undone from the file manager.
-pub fn move_to_trash(path: &Path) -> std::io::Result<PathBuf> {
+/// deletion can always be undone from the file manager. Only the file `seen`
+/// describes is moved: another one found under the name is left there.
+pub fn move_to_trash(path: &Path, seen: &Seen) -> std::io::Result<PathBuf> {
     let base = std::env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
         .unwrap_or_else(|| crate::paths::home().join(".local/share"))
         .join("Trash");
-    trash_into(&base, path)
+    trash_into(&base, path, seen)
 }
 
-fn trash_into(base: &Path, path: &Path) -> std::io::Result<PathBuf> {
+fn trash_into(base: &Path, path: &Path, seen: &Seen) -> std::io::Result<PathBuf> {
     let files = base.join("files");
     let info = base.join("info");
     // The trash is the user's alone (the spec asks for 0700): the names in it,
@@ -462,9 +535,13 @@ fn trash_into(base: &Path, path: &Path) -> std::io::Result<PathBuf> {
                 return Err(err);
             }
         }
-        match move_noreplace(path, &target) {
+        match move_seen_noreplace(path, &target, seen) {
             Ok(()) => return Ok(target),
             Err(err) => {
+                // Unless the file ended up in the trash after all.
+                if !matches!(target.try_exists(), Ok(false)) && err.kind() != std::io::ErrorKind::AlreadyExists {
+                    return Err(err);
+                }
                 let _ = std::fs::remove_file(&info_file);
                 if err.kind() != std::io::ErrorKind::AlreadyExists {
                     return Err(err);
@@ -536,6 +613,39 @@ pub fn in_quiet_hours(start: &str, end: &str, now_minutes: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn seen(path: &Path) -> Seen {
+        Seen::of(&std::fs::symlink_metadata(path).unwrap())
+    }
+
+    #[test]
+    fn only_the_file_that_was_looked_at_goes_to_the_trash() {
+        let dir = tempfile::tempdir().unwrap();
+        let trash = dir.path().join("Trash");
+        let photo = dir.path().join("a.jpg");
+        std::fs::write(&photo, b"downloaded").unwrap();
+        let looked = seen(&photo);
+        // Another file takes the name before the move: same size, same second.
+        std::fs::rename(&photo, dir.path().join("aside")).unwrap();
+        std::fs::write(&photo, b"mine now!!").unwrap();
+        assert!(trash_into(&trash, &photo, &looked).is_err());
+        assert_eq!(std::fs::read(&photo).unwrap(), b"mine now!!");
+        assert_eq!(std::fs::read_dir(trash.join("files")).unwrap().count(), 0);
+        assert_eq!(std::fs::read_dir(trash.join("info")).unwrap().count(), 0);
+        // Written to since it was looked at: longer now.
+        let looked = seen(&photo);
+        std::fs::write(&photo, b"mine now, and longer").unwrap();
+        assert!(trash_into(&trash, &photo, &looked).is_err());
+        assert_eq!(std::fs::read(&photo).unwrap(), b"mine now, and longer");
+        assert_eq!(std::fs::read_dir(trash.join("files")).unwrap().count(), 0);
+        // The copying move (another drive) takes only that file too.
+        let looked = seen(&dir.path().join("aside"));
+        assert!(move_by_copy(&photo, &dir.path().join("b.jpg"), Some(&looked)).is_err());
+        assert!(photo.exists() && !dir.path().join("b.jpg").exists());
+        // Unchanged, it goes.
+        let moved = trash_into(&trash, &photo, &seen(&photo)).unwrap();
+        assert!(!photo.exists() && moved.exists());
+    }
 
     #[test]
     fn symlinks_are_never_read_as_photos() {
@@ -651,7 +761,7 @@ mod tests {
         unsafe { std::env::set_var("XDG_DATA_HOME", dir.path().join("data")) };
         let photo = dir.path().join("a.jpg");
         std::fs::write(&photo, b"x").unwrap();
-        let moved = move_to_trash(&photo).unwrap();
+        let moved = move_to_trash(&photo, &seen(&photo)).unwrap();
         let trash = dir.path().join("data/Trash");
         assert!(moved.exists() && !photo.exists());
         assert_eq!((mode(&trash), mode(&trash.join("files")), mode(&trash.join("info"))), (0o700, 0o700, 0o700));
@@ -713,10 +823,10 @@ mod tests {
         assert!(!folder.join(".tmp1").exists() && !folder.join(".tmp2").exists());
         // The copy used across drives refuses a taken name the same way.
         std::fs::write(folder.join(".tmp3"), b"third").unwrap();
-        let err = move_by_copy(&folder.join(".tmp3"), &folder.join("a.jpg")).unwrap_err();
+        let err = move_by_copy(&folder.join(".tmp3"), &folder.join("a.jpg"), None).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
         assert_eq!(std::fs::read(folder.join("a.jpg")).unwrap(), b"someone's");
-        move_by_copy(&folder.join(".tmp3"), &folder.join("b.jpg")).unwrap();
+        move_by_copy(&folder.join(".tmp3"), &folder.join("b.jpg"), None).unwrap();
         assert_eq!(std::fs::read(folder.join("b.jpg")).unwrap(), b"third");
         assert!(!folder.join(".tmp3").exists());
     }
@@ -732,7 +842,7 @@ mod tests {
         std::fs::write(trash.join("info/p (1).jpg.trashinfo"), b"left behind").unwrap();
         let photo = dir.path().join("p.jpg");
         std::fs::write(&photo, b"photo").unwrap();
-        let moved = trash_into(&trash, &photo).unwrap();
+        let moved = trash_into(&trash, &photo, &seen(&photo)).unwrap();
         assert_eq!(moved, trash.join("files/p (2).jpg"));
         assert_eq!(std::fs::read(&moved).unwrap(), b"photo");
         assert!(!photo.exists());
@@ -746,7 +856,7 @@ mod tests {
         if unsafe { libc::geteuid() } != 0 {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(trash.join("files"), std::fs::Permissions::from_mode(0o555)).unwrap();
-            assert!(trash_into(&trash, &late).is_err());
+            assert!(trash_into(&trash, &late, &seen(&late)).is_err());
             std::fs::set_permissions(trash.join("files"), std::fs::Permissions::from_mode(0o755)).unwrap();
             assert!(!trash.join("info/late.jpg.trashinfo").exists());
             assert!(late.exists());

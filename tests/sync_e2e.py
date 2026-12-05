@@ -305,20 +305,27 @@ def main():
         # s0 leaves the album untouched here; s1 leaves it after being edited here.
         with open(f"{mirror}/s1.jpg", "ab") as f:
             f.write(b"edited since")
-        album_remove("Small", [by_name["s0.jpg"], by_name["s1.jpg"]])
+        # s2 too, but rewritten in place to the same length and given its old date back.
+        was = os.stat(f"{mirror}/s2.jpg")
+        with open(f"{mirror}/s2.jpg", "r+b") as f:
+            f.write(b"X" * min(8, was.st_size))
+        os.utime(f"{mirror}/s2.jpg", ns=(was.st_atime_ns, was.st_mtime_ns))
+        assert os.stat(f"{mirror}/s2.jpg").st_size == was.st_size
+        album_remove("Small", [by_name["s0.jpg"], by_name["s1.jpg"], by_name["s2.jpg"]])
         after_passes("the unchanged file goes to the trash", lambda: not os.path.exists(f"{mirror}/s0.jpg"), 60)
         assert os.path.exists(os.path.join(trash_dir, "s0.jpg")), os.listdir(trash_dir)
-        wait_for("the edited file is reported as kept", lambda: any("changed since" in e["message"] for e in events("failed")), 30)
+        wait_for("both edited files are reported as kept", lambda: sum("changed since" in e["message"] for e in events("failed")) >= 2, 30)
         assert os.path.exists(f"{mirror}/s1.jpg"), "a file edited since its download was trashed"
-        assert not os.path.exists(os.path.join(trash_dir, "s1.jpg"))
+        assert os.path.exists(f"{mirror}/s2.jpg"), "a file edited without a change of size or date was trashed"
+        assert not os.path.exists(os.path.join(trash_dir, "s1.jpg")) and not os.path.exists(os.path.join(trash_dir, "s2.jpg"))
         print("ok: a photo removed from the album is trashed here only if the file is unchanged")
 
-        # The album answers empty: the five files left are kept.
-        album_remove("Small", [by_name[f"s{i}.jpg"] for i in range(2, 7)])
+        # The album answers empty: the four files left in it are kept.
+        album_remove("Small", [by_name[f"s{i}.jpg"] for i in range(3, 7)])
         after_passes("the emptied album is reported", lambda: any("left the album at once" in e["message"] for e in events("failed")), 60)
         backend.call("sync.rescan")
         time.sleep(6)
-        assert all(os.path.exists(f"{mirror}/s{i}.jpg") for i in range(2, 7)), sorted(os.listdir(mirror))
+        assert all(os.path.exists(f"{mirror}/s{i}.jpg") for i in range(3, 7)), sorted(os.listdir(mirror))
         print("ok: an album that suddenly answers empty trashes nothing here")
 
         # A partial download a stopped backend left behind is cleared; a
